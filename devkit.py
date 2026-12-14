@@ -3,7 +3,7 @@
 
 Layout (KB root: <repo-root>/docs/dev-kit, override with DEV_KIT_DIR):
   STATUS.md              ephemeral: what changed, in progress, blockers, exact next step
-  TASKS.md               persistent todo list: ## Open / ## Done, ids T-001..., dated, with evidence
+  TASKS.md               persistent todo list: ## Open / ## Done, stable task IDs, dated, with evidence
   sessions/YYYY-MM-DD.md append-only session log: progress, findings, hypotheses, handoffs
   knowledge/<topic>.md   durable facts: architecture, design, security, production, setup,
                          conventions, gotchas (+ any topic you add)
@@ -16,11 +16,14 @@ import argparse
 import contextlib
 import datetime as dt
 import hashlib
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import uuid
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 
 try:
@@ -29,6 +32,10 @@ except ImportError:  # Windows: no locking, single-writer use only
     fcntl = None
 
 KB_REL = Path("docs/dev-kit")
+TASK_ID = r"T-(?:[0-9a-f]{16}|\d{3,})(?![\w-])"
+HYPOTHESIS_ID = r"H-(?:[0-9a-f]{16}|\d+)(?![\w-])"
+PENDING_CHANGE = Path(".devkit/pending.json")
+EVENT_MARKER = re.compile(r" <!-- devkit event (?P<id>[0-9a-f]{32}) (?P<request>[0-9a-f]{64}) -->$")
 
 # Topic files seeded by `init`: (title, purpose, sections). Sections give every fact an obvious home.
 TOPICS = {
@@ -64,23 +71,31 @@ URL_CRED_RE = re.compile(r"://[^/\s:@]+:([^/\s@]+)@([^/\s:]+)")
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"}
 
 
-def find_root() -> Path:
+def find_git_root(cwd):
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True,
+                             text=True, check=True).stdout.strip()
+        return Path(top).resolve()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def find_root(cwd, git_root) -> Path:
     env = os.environ.get("DEV_KIT_DIR")
     if env:
         return Path(env).resolve()
-    cwd = Path.cwd().resolve()
-    for d in [cwd, *cwd.parents]:  # an existing KB wins
+    for d in [cwd, *cwd.parents]:
         if (d / KB_REL / "TASKS.md").exists():
             return d / KB_REL
-    try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
-                             text=True, check=True).stdout.strip()
-        return Path(top) / KB_REL
-    except Exception:
-        return cwd / KB_REL
+        if d == git_root or (d / ".git").exists():
+            return d / KB_REL
+    return cwd / KB_REL
 
 
-ROOT = find_root()
+CWD = Path.cwd().resolve()
+GIT_ROOT = find_git_root(CWD)
+ROOT = find_root(CWD, GIT_ROOT)
+PROJECT = (GIT_ROOT or CWD) if os.environ.get("DEV_KIT_DIR") else ROOT.parent.parent
 TODAY = dt.date.today().isoformat()
 
 
@@ -88,9 +103,10 @@ def now() -> str:
     return dt.datetime.now().strftime("%H:%M")
 
 
-def need_kb():
+def need_kb(*, suggest_init=True):
     if not (ROOT / "TASKS.md").exists():
-        sys.exit(f"No dev-kit at {ROOT}. Run: devkit.py init")
+        hint = " Run: devkit.py init" if suggest_init else ""
+        sys.exit(f"No dev-kit at {ROOT}.{hint}")
 
 
 def _is_value(v: str) -> bool:
@@ -140,15 +156,20 @@ def slug(s: str) -> str:
 def save(p: Path, text: str):
     """Atomic write: a crash mid-write never leaves a truncated file."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, p)
+    tmp = p.with_name(f".devkit-tmp-{uuid.uuid4().hex}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", newline="\n") as output:
+            output.write(text)
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 @contextlib.contextmanager
 def locked():
     """Serialize all commands on this kit. The lock lives in the temp dir, not the repo."""
-    key = hashlib.sha1(str(ROOT).encode()).hexdigest()[:12]
+    key = hashlib.sha1(str(ROOT.resolve()).encode()).hexdigest()[:12]
     with open(Path(tempfile.gettempdir()) / f"devkit-{key}.lock", "w") as f:
         if fcntl:
             fcntl.flock(f, fcntl.LOCK_EX)
@@ -166,6 +187,84 @@ def append_session(line: str):
     write_if_missing(p, f"# Session log {TODAY}\n\n")
     with p.open("a") as f:
         f.write(line.rstrip() + "\n")
+
+
+def ignore_pending_change():
+    ignore = ROOT / ".gitignore"
+    text = ignore.read_text() if ignore.exists() else ""
+    entries = [entry for entry in ("/.devkit/", ".devkit-tmp-*") if entry not in text.splitlines()]
+    if entries:
+        newline = "\n" if text and not text.endswith("\n") else ""
+        save(ignore, text + newline + "\n".join(entries) + "\n")
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest() if text is not None else None
+
+
+def request_signature(a):
+    args = {key: value for key, value in vars(a).items() if key != "f"}
+    return digest(json.dumps(args, sort_keys=True))
+
+
+def read_pending_change(path):
+    try:
+        change = json.loads(path.read_text())
+        fields = ("target", "contents", "event", "id", "day", "request", "reply")
+        if not all(isinstance(change[field], str) for field in fields):
+            raise ValueError("invalid fields")
+        if change["target"] not in ("TASKS.md", "STATUS.md") or not re.fullmatch(r"[0-9a-f]{32}", change["id"]):
+            raise ValueError("invalid target or event ID")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", change["day"]):
+            raise ValueError("invalid event date")
+        if not re.fullmatch(r"[0-9a-f]{64}", change["request"]):
+            raise ValueError("invalid request digest")
+        if change["before"] is not None and not re.fullmatch(r"[0-9a-f]{64}", change["before"]):
+            raise ValueError("invalid original file digest")
+        return change
+    except (KeyError, ValueError, TypeError) as error:
+        sys.exit(f"Cannot read pending change at {path}: {error}")
+
+
+def finish_change(change):
+    """Replay one pending state change and append its audit event exactly once under the kit lock."""
+    target = ROOT / change["target"]
+    current = digest(target.read_text()) if target.exists() else None
+    if current != digest(change["contents"]):
+        if current != change["before"]:
+            sys.exit(f"Cannot recover {target.name}: the file changed after the write started. "
+                     f"Review {ROOT / PENDING_CHANGE} against the current file and branch.")
+        save(target, change["contents"])
+
+    marker = f' <!-- devkit event {change["id"]} {change["request"]} -->'
+    day = change["day"]
+    log = ROOT / "sessions" / f"{day}.md"
+    text = log.read_text() if log.exists() else f"# Session log {day}\n\n"
+    if marker + "\n" not in text:
+        newline = "\n" if text and not text.endswith("\n") else ""
+        save(log, text + newline + change["event"].rstrip() + marker + "\n")
+    (ROOT / PENDING_CHANGE).unlink()
+
+
+def write_change(a, target, before, contents, event, reply, *, event_id=None):
+    """Keep enough state to finish a write after interruption without repeating its audit event."""
+    ignore_pending_change()
+    contents = contents.replace("\r\n", "\n").replace("\r", "\n")
+    event = event.replace("\r\n", "\n").replace("\r", "\n")
+    change = {"target": target, "before": digest(before), "contents": contents, "event": event,
+              "id": event_id or uuid.uuid4().hex, "day": TODAY, "request": request_signature(a), "reply": reply}
+    save(ROOT / PENDING_CHANGE, json.dumps(change) + "\n")
+    finish_change(change)
+    print(reply)
+
+
+def recorded_request(event_id):
+    for path in sorted((ROOT / "sessions").glob("*.md"), reverse=True):
+        for line in path.read_text().splitlines():
+            match = EVENT_MARKER.search(line)
+            if match and match["id"] == event_id:
+                return match["request"]
+    return None
 
 
 def topic_template(key: str) -> str:
@@ -187,35 +286,145 @@ def cmd_init(a):
     for key in TOPICS:
         write_if_missing(ROOT / "knowledge" / f"{key}.md", topic_template(key))
     # Two branches that both add tasks or log lines would otherwise conflict on every merge.
-    # Union keeps both sides; read_tasks() then heals any duplicates the union leaves behind.
+    # Union keeps both sides. The task commands can reconcile copies of the same task.
     write_if_missing(ROOT / ".gitattributes", "TASKS.md merge=union\nsessions/*.md merge=union\n")
+    ignore_pending_change()
     (ROOT / "sessions").mkdir(parents=True, exist_ok=True)
     (ROOT / "decisions").mkdir(parents=True, exist_ok=True)
     print(f"dev-kit ready at {ROOT}")
 
 
+def warn_branch_mismatch(status):
+    recorded = re.search(r"^Git: branch (\S+) @ (\S+)", status, re.M)
+    current = git("rev-parse", "--abbrev-ref", "HEAD") if recorded else None
+    if current and recorded.group(1) != current:
+        print(f"!!! STATUS.md was written on branch {recorded.group(1)}, but you are on {current}. "
+              "Its next step may not apply here.\n")
+
+
+def decision_summary(p):
+    txt = p.read_text()
+    status = re.search(r"^Status:\s*(.+)$", txt, re.M)
+    todo = "  <- unfinished: still has TODO" if re.search(r"^TODO", txt, re.M) else ""
+    return f"{p.name}  [{status.group(1) if status else '?'}]{todo}"
+
+
+BRIEF_ITEMS = 10
+BRIEF_WIDTH = 240
+
+
+def print_preview(title, lines, hint, *, omitted=False):
+    print(f"=== {title}")
+    truncated = omitted or len(lines) > BRIEF_ITEMS
+    for line in lines[:BRIEF_ITEMS]:
+        if len(line) > BRIEF_WIDTH:
+            line = line[:BRIEF_WIDTH - 1] + "…"
+            truncated = True
+        print(line)
+    if not lines:
+        print("(none)")
+    if truncated:
+        print(f"(preview truncated) {hint}")
+    print()
+
+
+def load_brief(tail, requested_task):
+    need_kb(suggest_init=False)
+    print(f"=== dev-kit: {ROOT}\n")
+    status_path = ROOT / "STATUS.md"
+    status = status_path.read_text() if status_path.is_file() else ""
+    pieces = re.split(r"^## ([^\n]+)\n", status, flags=re.M)
+    metadata = pieces[0]
+    linked_task = re.search(rf"^Task: ({TASK_ID})$", metadata, re.M)
+    handoff_task = linked_task.group(1) if linked_task else None
+    selected_task = requested_task or handoff_task
+    warn_branch_mismatch(metadata)
+    sections = dict(zip(pieces[1::2], pieces[2::2]))
+    handoff = [line for line in metadata.splitlines() if line.startswith(("Last handoff: ", "Git: ", "Task: "))]
+    if not requested_task or requested_task == handoff_task:
+        fields = ("Next step", "Blockers", "In progress", "Changed this session")
+        handoff.extend(f"{field}: {one_line(sections[field])}" for field in fields if sections.get(field, "").strip())
+    elif handoff:
+        handoff.append("The latest handoff has a different focus. Read STATUS.md for its details.")
+    print_preview("Handoff", handoff, "Read STATUS.md for the full handoff.")
+
+    op, dn = read_tasks()
+    warn_task_repairs(op, dn)
+    entries = list(session_entries())
+    hypotheses, resolved = hypothesis_state(entries)
+    warn_ambiguous_hypotheses(hypotheses)
+    focus = None
+    if requested_task:
+        focus = find_task(requested_task, op + dn)
+    elif handoff_task:
+        matches = [line for line in op + dn if tid_of(line) == handoff_task]
+        if len(matches) == 1:
+            focus = matches[0]
+        else:
+            print(f"Handoff task {handoff_task} is missing or ambiguous. Check TASKS.md.", file=sys.stderr)
+    cutoff = legacy_renumber_cutoff(selected_task, entries) if focus else -1
+    if focus:
+        print_task_focus(focus, entries[cutoff + 1:], legacy_history=cutoff >= 0)
+    if not requested_task:
+        print_preview("Open tasks", [line for line in op if TASK_RE.match(line)],
+                      "Run `task list --read-only` to see all open tasks.")
+
+    opened = unresolved_hypotheses(hypotheses, resolved, selected_task if focus else None)
+    if cutoff >= 0:
+        trusted = set(entries[cutoff + 1:])
+        opened = [entry for entry in opened if entry in trusted]
+    if focus and not requested_task:
+        nearby = set(opened)
+        opened.extend(entry for entry in unresolved_hypotheses(hypotheses, resolved) if entry not in nearby)
+    if opened:
+        print_preview("Unresolved hypotheses", [f"{day} {line[2:]}" for day, line in opened],
+                      "Search for a hypothesis ID or read sessions/ for its history.")
+
+    if focus and tail:
+        history = task_history(selected_task, entries)
+        count = min(tail, BRIEF_ITEMS)
+        print_preview("Recent task history", history[-count:],
+                      f"Run `task show {selected_task} --read-only` for the full history.", omitted=len(history) > count)
+    logs = sorted((ROOT / "sessions").glob("*.md")) if tail and not focus else []
+    if logs:
+        count = min(tail, BRIEF_ITEMS)
+        path = logs[-1]
+        with path.open() as log:
+            recent = list(deque(log, maxlen=count + 1))
+        print_preview(f"Last session log: {path.name}",
+                      [EVENT_MARKER.sub("", line.rstrip("\r\n")) for line in recent[-count:]],
+                      f"Read sessions/{path.name} for the full log.", omitted=len(recent) > count)
+
+    topics = sorted(p.stem for p in (ROOT / "knowledge").glob("*.md"))
+    print_preview("Knowledge topics (`show TOPIC`)", topics, "Browse knowledge/ for all topics.")
+    decisions = sorted((ROOT / "decisions").glob("*.md"), reverse=True)
+    print_preview("Decisions", [decision_summary(p) for p in decisions[:BRIEF_ITEMS]],
+                  "Browse decisions/ for the full records.", omitted=len(decisions) > BRIEF_ITEMS)
+
+
 def cmd_load(a):
     """Everything a new session should read first (knowledge is indexed, not dumped)."""
+    if a.brief:
+        return load_brief(a.tail, a.task)
     need_kb()
     heal_tasks()
     print(f"=== dev-kit: {ROOT}\n")
     status = (ROOT / "STATUS.md").read_text().split("\n## Open tasks at handoff")[0]  # live list follows
     print(status.strip(), "\n")
-    m, g = re.search(r"^Git: branch (\S+) @ (\S+)", status, re.M), git_state()
-    if m and g and m.group(1) != g[0]:
-        print(f"!!! STATUS.md was written on branch {m.group(1)}, but you are on {g[0]}. "
-              "Its next step may not apply here.\n")
+    warn_branch_mismatch(status)
     print("=== Open tasks")
     print("\n".join(open_tasks()) or "(none)", "\n")
-    logs = sorted((ROOT / "sessions").glob("*.md"))
+    logs = sorted((ROOT / "sessions").glob("*.md")) if a.tail else []
     if logs:
         lines = logs[-1].read_text().splitlines()
         print(f"=== Last session log: {logs[-1].name} (last {a.tail} lines)")
-        print("\n".join(lines[-a.tail:]), "\n")
-    hyp = unresolved_hypotheses()
+        print("\n".join(EVENT_MARKER.sub("", line) for line in lines[-a.tail:]), "\n")
+    hypotheses, resolved = hypothesis_state(session_entries())
+    warn_ambiguous_hypotheses(hypotheses)
+    hyp = unresolved_hypotheses(hypotheses, resolved)
     if hyp:
         print("=== Unresolved hypotheses (log --kind confirmed|refuted --resolves H-n)")
-        print("\n".join(hyp), "\n")
+        print("\n".join(line for _, line in hyp), "\n")
     print("=== Knowledge (entries per topic; read the ones relevant to your task with `show <topic>`)")
     for p in sorted((ROOT / "knowledge").glob("*.md")):
         txt = p.read_text()
@@ -227,10 +436,7 @@ def cmd_load(a):
     if decs:
         print("\n=== Decisions")
         for p in decs:
-            txt = p.read_text()
-            m = re.search(r"^Status:\s*(.+)$", txt, re.M)
-            todo = "  <- unfinished: still has TODO" if re.search(r"^TODO", txt, re.M) else ""
-            print(f"  {p.name}  [{m.group(1) if m else '?'}]{todo}")
+            print(f"  {decision_summary(p)}")
     stale = stale_refs()
     if stale:
         print(f"\n=== {len(stale)} knowledge line(s) point at missing paths or npm scripts: run `check`")
@@ -238,18 +444,42 @@ def cmd_load(a):
 
 # ---------------------------------------------------------------- session log
 
-HYP_RE = re.compile(r"\[HYPOTHESIS (H-\d+)\]")
-RES_RE = re.compile(r"\[(?:CONFIRMED|REFUTED) (H-\d+)\]")
+LOG_ENTRY_RE = re.compile(rf"^- \d{{2}}:\d{{2}} (?:\[(?P<kind>[A-Z]+)(?: (?P<hypothesis>{HYPOTHESIS_ID}))?\] )?"
+                          rf"(?:\((?P<task>{TASK_ID})\) )?(?P<message>.*)$")
 
 
-def all_log_lines():
-    return [l for p in sorted((ROOT / "sessions").glob("*.md")) for l in p.read_text().splitlines()]
+def session_entries():
+    for p in sorted((ROOT / "sessions").glob("*.md")):
+        for line in p.read_text().splitlines():
+            yield p.stem, EVENT_MARKER.sub("", line)
 
 
-def unresolved_hypotheses():
-    lines = all_log_lines()
-    done = {m.group(1) for l in lines if (m := RES_RE.search(l))}
-    return [l.strip() for l in lines if (m := HYP_RE.search(l)) and m.group(1) not in done]
+def hypothesis_state(entries):
+    hypotheses = defaultdict(dict)
+    resolved = set()
+    for day, line in entries:
+        match = LOG_ENTRY_RE.match(line)
+        if not match or not match["hypothesis"]:
+            continue
+        hid = match["hypothesis"]
+        if match["kind"] == "HYPOTHESIS":
+            hypotheses[hid][(day, line)] = match["task"]
+        elif match["kind"] in ("CONFIRMED", "REFUTED"):
+            resolved.add(hid)
+    return hypotheses, resolved
+
+
+def warn_ambiguous_hypotheses(hypotheses):
+    ambiguous = [hid for hid, records in hypotheses.items() if len(records) > 1]
+    if ambiguous:
+        sample = ", ".join(ambiguous[:BRIEF_ITEMS])
+        print(f"Ambiguous hypothesis IDs in sessions/ ({len(ambiguous)}): {sample}. Their resolution needs review.",
+              file=sys.stderr)
+
+
+def unresolved_hypotheses(hypotheses, resolved, task=None):
+    return [entry for hid, records in hypotheses.items() if hid not in resolved and len(records) == 1
+            for entry, linked in records.items() if task is None or linked == task]
 
 
 def cmd_log(a):
@@ -259,22 +489,27 @@ def cmd_log(a):
     if a.resolves and a.kind not in ("confirmed", "refuted"):
         sys.exit("--resolves only goes with --kind confirmed or --kind refuted")
     if a.kind == "hypothesis":
-        n = max((int(m.group(1)[2:]) for l in all_log_lines() if (m := HYP_RE.search(l))), default=0)
-        tag = f"[HYPOTHESIS H-{n + 1}] "
+        tag = f"[HYPOTHESIS H-{uuid.uuid4().hex[:16]}] "
     elif a.kind in ("confirmed", "refuted"):
         if a.resolves:
-            lines = all_log_lines()
-            if not any((m := HYP_RE.search(l)) and m.group(1) == a.resolves for l in lines):
-                sys.exit(f"no hypothesis {a.resolves}; open ones: "
-                         + (", ".join(HYP_RE.search(l).group(1) for l in unresolved_hypotheses()) or "none"))
-            if any((m := RES_RE.search(l)) and m.group(1) == a.resolves for l in lines):
+            hypotheses, resolved = hypothesis_state(session_entries())
+            matches = hypotheses.get(a.resolves)
+            if not matches:
+                sys.exit(f"no hypothesis {a.resolves}; see `load --brief` for open hypotheses")
+            if len(matches) > 1:
+                sys.exit(f"hypothesis {a.resolves} is ambiguous; review sessions/ before resolving it")
+            if a.resolves in resolved:
                 sys.exit(f"{a.resolves} is already resolved")
+            linked = next(iter(matches.values()))
+            if linked and a.task and a.task != linked:
+                sys.exit(f"hypothesis {a.resolves} belongs to {linked}, not {a.task}")
+            a.task = a.task or linked
         tag = f"[{a.kind.upper()}{' ' + a.resolves if a.resolves else ''}] "
     else:
-        tag = {"progress": "", "finding": "[FINDING] ", "blocker": "[BLOCKER] "}[a.kind]
+        tag = f"[{a.kind.upper()}] "
     if a.task:
-        if not any(tid_of(l) == a.task for l in sum(read_tasks(), [])):
-            sys.exit(f"--task {a.task}: no such task")
+        op, dn = read_tasks()
+        find_task(a.task, op + dn)
         tag += f"({a.task}) "
     append_session(f"- {now()} {tag}{a.text}")
     print(f"logged to sessions/{TODAY}.md: {tag.strip() or 'progress'}")
@@ -282,13 +517,18 @@ def cmd_log(a):
 
 # ---------------------------------------------------------------- tasks
 
-TASK_RE = re.compile(r"^- \[([ ~x])\] (?:~~)?(T-\d{3,})\b")
+TASK_RE = re.compile(rf"^- \[([ ~x])\] (?:~~)?({TASK_ID})")
+LEGACY_RENUMBER_RE = re.compile(r"^- \d{2}:\d{2} tasks healed: duplicate id (T-\d+) renumbered to (T-\d+):")
+DONE_RE = re.compile(rf"^- \[x\] ({TASK_ID}) (.*?) · done (\d{{4}}-\d{{2}}-\d{{2}}) · evidence: (.*)$")
+DROP_RE = re.compile(rf"^- \[x\] ~~({TASK_ID}) (.*?)~~ · dropped (\d{{4}}-\d{{2}}-\d{{2}}) · reason: (.*)$")
+DONE_EVENT_RE = re.compile(rf"^- (\d{{2}}:\d{{2}}) task done ({TASK_ID}); evidence: (.*)$")
 
 
-def read_tasks():
+def read_tasks(text=None):
     """-> (open_lines, done_lines). Non-task lines inside a section are kept in place."""
+    text = (ROOT / "TASKS.md").read_text() if text is None else text
     op, dn, cur = [], [], None
-    for l in (ROOT / "TASKS.md").read_text().splitlines():
+    for l in text.splitlines():
         if l.strip() == "## Open":
             cur = op
         elif l.strip() == "## Done":
@@ -298,9 +538,8 @@ def read_tasks():
     return op, dn
 
 
-def write_tasks(op, dn):
-    save(ROOT / "TASKS.md", "# Tasks\n\n## Open\n\n" + "".join(l + "\n" for l in op) +
-         "\n## Done\n\n" + "".join(l + "\n" for l in dn))
+def task_text(op, dn):
+    return "# Tasks\n\n## Open\n\n" + "".join(l + "\n" for l in op) + "\n## Done\n\n" + "".join(l + "\n" for l in dn)
 
 
 def tid_of(line):
@@ -309,28 +548,32 @@ def tid_of(line):
 
 
 def task_key(line):
-    """(id, title) identifies one task across its states; the title stops at the first ' · ' metadata."""
+    """Identify copies of one task by the fields that stay fixed across transitions."""
     m = TASK_RE.match(line)
     if not m:
         return None
-    return m.group(2), line[m.end():].strip().strip("~").split(" · ")[0].strip()
+    body = line[m.end():].strip()
+    added = re.match(rf"(?P<title>.+?) · added (?P<date>\d{{4}}-\d{{2}}-\d{{2}})"
+                     rf"(?: · from (?P<parent>{TASK_ID}))?(?=$|~~| · )", body)
+    if added:
+        return m.group(2), added.group("title"), added.group("date"), added.group("parent")
+    return m.group(2), body.split(" · ")[0].rstrip("~"), None, None
 
 
-def heal_tasks():
-    """Repair what a git union-merge of two branches can leave behind:
+def task_repairs(op, dn):
+    """Compute repairs for what a git union-merge of two branches can leave behind:
     the same task (id + title) open on one side and done on the other -> done wins;
-    the same task in two states ([ ] vs [~], or done twice) -> keep the most advanced one;
-    two different tasks sharing an id -> renumber the later one."""
-    op, dn = read_tasks()
+    the same task open twice -> keep the most advanced state; identical Done copies -> keep one."""
     msgs = []
-    dn2, done_keys = [], set()
-    for l in dn:  # newest first, so the first copy of a task is the one kept
+    dn2, done_keys, done_lines = [], set(), set()
+    for l in dn:
         k = task_key(l)
-        if k and k in done_keys:
-            msgs.append(f"{k[0]} was in Done twice; kept the newest entry")
+        if k and l in done_lines:
+            msgs.append(f"{k[0]} had an identical Done entry twice; kept one copy")
             continue
         if k:
             done_keys.add(k)
+            done_lines.add(l)
         if k or l not in dn2:
             dn2.append(l)
     op2, open_at = [], {}
@@ -349,124 +592,192 @@ def heal_tasks():
             if k:
                 open_at[k] = len(op2)
             op2.append(l)
-    used, nxt = set(), max((int(t[2:]) for l in op2 + dn2 if (t := tid_of(l))), default=0)
-    for lst in (dn2, op2):
-        for i, l in enumerate(lst):
-            t = tid_of(l)
-            if t and t in used:
-                nxt += 1
-                new = f"T-{nxt:03d}"
-                lst[i] = l.replace(t, new, 1)
-                msgs.append(f"duplicate id {t} renumbered to {new}: {l[6:60]}")
-                t = new
-            used.add(t)
+    return op2, dn2, msgs
+
+
+def warn_ambiguous_tasks(op, dn):
+    counts = Counter(tid_of(line) for line in op + dn if TASK_RE.match(line))
+    ambiguous = [tid for tid, count in sorted(counts.items()) if count > 1]
+    if ambiguous:
+        sample = ", ".join(ambiguous[:BRIEF_ITEMS])
+        print(f"Ambiguous task IDs in TASKS.md ({len(ambiguous)}): {sample}. Review their records before using them.",
+              file=sys.stderr)
+
+
+def warn_task_repairs(op, dn):
+    repaired_op, repaired_dn, messages = task_repairs(op, dn)
+    if messages:
+        print("TASKS.md needs merge repair. `load` reconciles copies of the same task.", file=sys.stderr)
+    warn_ambiguous_tasks(repaired_op, repaired_dn)
+
+
+def heal_tasks():
+    op2, dn2, msgs = task_repairs(*read_tasks())
     if msgs:
-        write_tasks(op2, dn2)
+        save(ROOT / "TASKS.md", task_text(op2, dn2))
         for m in msgs:
             append_session(f"- {now()} tasks healed: {m}")
             print(f"healed TASKS.md: {m}")
+    warn_ambiguous_tasks(op2, dn2)
 
 
 def open_tasks():
     return [l for l in read_tasks()[0] if TASK_RE.match(l)]
 
 
-def task_history(tid):
+def task_history(tid, entries):
     """-> ['YYYY-MM-DD HH:MM text'] for every session-log line that mentions tid."""
-    rx = re.compile(rf"\b{re.escape(tid)}\b")
-    out = []
-    for p in sorted((ROOT / "sessions").glob("*.md")):
-        for l in p.read_text().splitlines():
-            if rx.search(l):
-                out.append(f"{p.stem} {l.strip().lstrip('- ').strip()}")
-    return out
+    rx = re.compile(rf"(?<![\w-]){re.escape(tid)}(?![\w-])")
+    return [f"{day} {line[2:] if line.startswith('- ') else line}" for day, line in entries if rx.search(line)]
+
+
+def find_task(tid, lines):
+    matches = [line for line in lines if tid_of(line) == tid]
+    if not matches:
+        sys.exit(f"no task {tid}")
+    if len(matches) > 1:
+        sys.exit(f"task {tid} is ambiguous: {len(matches)} entries in TASKS.md")
+    return matches[0]
+
+
+def legacy_renumber_cutoff(tid, entries):
+    return max((i for i, (_, line) in enumerate(entries)
+                if (match := LEGACY_RENUMBER_RE.match(line)) and tid in match.groups()), default=-1)
 
 
 def task_show(tid, op, dn):
-    line = next((l for l in op + dn if tid_of(l) == tid), None)
-    if not line:
-        sys.exit(f"no task {tid}")
-    print(line)
-    kids = [l for l in op + dn if f" · from {tid}" in l]
+    print(find_task(tid, op + dn))
+    kids = [line for line in op + dn if (key := task_key(line)) and key[3] == tid]
     if kids:
         print("\nFollow-up tasks:\n" + "\n".join(kids))
-    hist = task_history(tid)
+    entries = list(session_entries())
+    if legacy_renumber_cutoff(tid, entries) >= 0:
+        print(f"{tid} was involved in a legacy ID collision. Verify the attribution of older history.", file=sys.stderr)
+    hist = task_history(tid, entries)
     print("\nLog:\n" + ("\n".join(f"  {h}" for h in hist) if hist else "  (no log entries)"))
 
 
-def task_move(a, op, dn):
+def print_task_focus(task, entries, *, legacy_history):
+    tid = tid_of(task)
+    records = [task]
+    completed = DONE_RE.match(task)
+    verified = (completed.group(3), "", completed.group(4)) if completed else None
+    blockers = []
+    if legacy_history:
+        records.append("Older log entries may refer to different tasks after a legacy ID collision. Review their sources.")
+    for day, line in entries:
+        done = DONE_EVENT_RE.match(line)
+        if done and completed and done.group(2) == tid and done.group(3) == completed.group(4):
+            candidate = (day, done.group(1), done.group(3))
+            if candidate[:2] >= verified[:2]:
+                verified = candidate
+        match = LOG_ENTRY_RE.match(line)
+        if not match or match["task"] != tid:
+            continue
+        if match["kind"] == "BLOCKER":
+            blockers.append(f"{day} {match['message']}")
+        elif match["kind"] in ("FINDING", "CONFIRMED", "REFUTED"):
+            candidate = (day, line[2:7], match["message"])
+            if verified is None or candidate[:2] >= verified[:2]:
+                verified = candidate
+    records.append(f"Last verified result: {verified[0]} {verified[2]}" if verified else "Last verified result: (none recorded)")
+    print_preview("Task context", records, f"Run `task show {tid} --read-only` for details.")
+    if blockers:
+        print_preview("Recorded task blockers (check whether still active)", list(reversed(blockers)),
+                      f"Run `task show {tid} --read-only` for the full history.")
+
+
+def task_move(a, before, op, dn):
     """Reprioritize: move an open task to the top of ## Open or just before another open task."""
     if bool(a.top) == bool(a.before):
         sys.exit("task move ID needs exactly one of --top or --before OTHER_ID")
-    src = [i for i, l in enumerate(op) if tid_of(l) == a.text]
-    if not src:
+    line = find_task(a.text, op + dn)
+    if line not in op:
         sys.exit(f"open task {a.text} not found")
-    line = op.pop(src[0])
+    reordered = op.copy()
+    reordered.remove(line)
     if a.top:
-        at = next((i for i, l in enumerate(op) if TASK_RE.match(l)), 0)
+        at = next((i for i, l in enumerate(reordered) if TASK_RE.match(l)), 0)
     else:
-        dst = [i for i, l in enumerate(op) if tid_of(l) == a.before]
-        if not dst:
+        destination = find_task(a.before, op + dn)
+        if destination not in reordered:
             sys.exit(f"open task {a.before} not found")
-        at = dst[0]
-    op.insert(at, line)
-    write_tasks(op, dn)
-    append_session(f"- {now()} task moved {a.text} " + ("to top" if a.top else f"before {a.before}"))
-    print("\n".join(l for l in op if TASK_RE.match(l)))
+        at = reordered.index(destination)
+    reordered.insert(at, line)
+    reply = "\n".join(l for l in reordered if TASK_RE.match(l))
+    if reordered == op:
+        print(reply)
+        return
+    event = f"- {now()} task moved {a.text} " + ("to top" if a.top else f"before {a.before}")
+    write_change(a, "TASKS.md", before, task_text(reordered, dn), event, reply)
 
 
 def cmd_task(a):
-    need_kb()
-    heal_tasks()
-    a.text, a.evidence = one_line(a.text), one_line(a.evidence)
-    op, dn = read_tasks()
+    need_kb(suggest_init=not a.read_only)
+    if not a.read_only:
+        heal_tasks()
+    before = (ROOT / "TASKS.md").read_text()
+    op, dn = read_tasks(before)
+    if a.read_only:
+        warn_task_repairs(op, dn)
     if a.action == "list":
         print("\n".join(l for l in op + (dn if a.all else []) if TASK_RE.match(l)) or "(no tasks)")
         return
     if a.action == "add":
-        guard(a.text)
-        if a.parent and not any(tid_of(l) == a.parent for l in op + dn):
-            sys.exit(f"--parent {a.parent}: no such task")
-        ids = [int(m.group(2)[2:]) for l in op + dn if (m := TASK_RE.match(l))]
-        tid = f"T-{(max(ids, default=0) + 1):03d}"
+        title = one_line(a.text)
+        if not title:
+            sys.exit("task add needs a title")
+        guard(title)
+        if a.parent:
+            find_task(a.parent, op + dn)
+        key = uuid.uuid5(uuid.NAMESPACE_URL, "dev-kit:task:" + a.request_id) if a.request_id else uuid.uuid4()
+        tid = f"T-{key.hex[:16]}"
+        if any(tid_of(line) == tid for line in op + dn):
+            _, original_title, _, original_parent = task_key(find_task(tid, op + dn))
+            if a.request_id and original_title == title and original_parent == a.parent:
+                print(tid)
+                return
+            sys.exit(f"task ID {tid} already exists with a different record")
         meta = f" · added {TODAY}" + (f" · from {a.parent}" if a.parent else "")
-        op.append(f"- [ ] {tid} {a.text}{meta}")
-        write_tasks(op, dn)
-        append_session(f"- {now()} task added {tid}: {a.text}")
-        print(tid)
+        op.append(f"- [ ] {tid} {title}{meta}")
+        write_change(a, "TASKS.md", before, task_text(op, dn), f"- {now()} task added {tid}: {title}", tid)
         return
     if a.action == "show":
         return task_show(a.text, op, dn)
     if a.action == "move":
-        return task_move(a, op, dn)
-    tid = a.text  # start / done / drop take an id
-    hit = [i for i, l in enumerate(op) if (m := TASK_RE.match(l)) and m.group(2) == tid]
-    if not hit:
-        sys.exit(f"open task {tid} not found")
-    i = hit[0]
-    body = op[i][len("- [ ] "):]
+        return task_move(a, before, op, dn)
+    tid = a.text
+    current = find_task(tid, op + dn)
+    evidence = one_line(a.evidence)
+    if a.action == "done" and not evidence:
+        sys.exit("--evidence is required (test run, command output, observed behaviour)")
+    guard(evidence)
+    if current not in op:
+        if a.action in ("done", "drop"):
+            closed = (DONE_RE if a.action == "done" else DROP_RE).match(current)
+            if closed and closed.group(4) == (evidence or "n/a"):
+                print(current)
+                return
+        sys.exit(f"task {tid} is already closed; review its recorded outcome")
+    i = op.index(current)
+    body = current[len("- [ ] "):]
     if a.action == "start":
-        if op[i].startswith("- [~] "):
+        if current.startswith("- [~] "):
             print(f"{tid} is already in progress")
             return
         op[i] = f"- [~] {body} · started {TODAY}"
-        write_tasks(op, dn)
-        append_session(f"- {now()} task started {tid}")
-        print(op[i])
+        write_change(a, "TASKS.md", before, task_text(op, dn), f"- {now()} task started {tid}", op[i])
         return
-    guard(a.evidence)
     op.pop(i)
     if a.action == "done":
-        if not a.evidence:
-            sys.exit("--evidence is required (test run, command output, observed behaviour)")
-        new = f"- [x] {body} · done {TODAY} · evidence: {a.evidence}"
-        append_session(f"- {now()} task done {tid}; evidence: {a.evidence}")
+        new = f"- [x] {body} · done {TODAY} · evidence: {evidence}"
+        event = f"- {now()} task done {tid}; evidence: {evidence}"
     else:
-        new = f"- [x] ~~{body}~~ · dropped {TODAY} · reason: {a.evidence or 'n/a'}"
-        append_session(f"- {now()} task dropped {tid}; reason: {a.evidence or 'n/a'}")
+        reason = evidence or "n/a"
+        new = f"- [x] ~~{body}~~ · dropped {TODAY} · reason: {reason}"
+        event = f"- {now()} task dropped {tid}; reason: {reason}"
     dn.insert(0, new)  # newest first; done items are history and are never removed
-    write_tasks(op, dn)
-    print(new)
+    write_change(a, "TASKS.md", before, task_text(op, dn), event, new)
 
 
 # ---------------------------------------------------------------- knowledge
@@ -555,7 +866,6 @@ def cmd_forget(a):
 
 # ---------------------------------------------------------------- check (stale-fact detection)
 
-PROJECT = ROOT.parent.parent if ROOT.parts[-2:] == KB_REL.parts else Path.cwd()
 # A path-like token: has a slash and a file-ish last segment (an extension or a dotfile), so prose
 # such as "light/dark" or "input/output" is not mistaken for a path.
 PATH_RE = re.compile(r"(?<![\w:/.-])((?:[\w.-]+/)+[\w.-]*\.[A-Za-z0-9]+)(?![\w/-])")
@@ -568,7 +878,6 @@ def stale_refs():
     pkg = PROJECT / "package.json"
     if pkg.exists():
         try:
-            import json
             scripts = set(json.loads(pkg.read_text()).get("scripts", {}))
         except ValueError:
             pass
@@ -612,9 +921,13 @@ def cmd_search(a):
     rx = re.compile(re.escape(a.term), re.I)
     hits = 0
     for p in sorted(ROOT.rglob("*.md")):
-        for n, l in enumerate(p.read_text().splitlines(), 1):
-            if rx.search(l):
-                print(f"{p.relative_to(ROOT)}:{n}: {l.strip()}")
+        for n, line in enumerate(p.read_text().splitlines(), 1):
+            line = EVENT_MARKER.sub("", line)
+            if rx.search(line):
+                if hits == a.limit:
+                    print("(more matches exist) Narrow the search or increase --limit.")
+                    return
+                print(f"{p.relative_to(ROOT)}:{n}: {line.strip()}")
                 hits += 1
     if not hits:
         print("(no matches)")
@@ -658,10 +971,6 @@ def cmd_decision(a):
 
 # ---------------------------------------------------------------- recap
 
-DONE_RE = re.compile(r"^- \[x\] (T-\d+) (.*?) · .*?· done (\d{4}-\d{2}-\d{2}) · evidence: (.*)$")
-DROP_RE = re.compile(r"^- \[x\] ~~(T-\d+) (.*?) · .*?~~ · dropped (\d{4}-\d{2}-\d{2}) · reason: (.*)$")
-
-
 def cmd_recap(a):
     """Markdown summary of a date range: for a PR description, a changelog or a weekly update."""
     need_kb()
@@ -670,8 +979,10 @@ def cmd_recap(a):
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", since):
         sys.exit("--since takes a date: YYYY-MM-DD")
     op, dn = read_tasks()
-    done = [m.groups() for l in dn if (m := DONE_RE.match(l)) and m.group(3) >= since]
-    dropped = [m.groups() for l in dn if (m := DROP_RE.match(l)) and m.group(3) >= since]
+    done = [(m.group(1), task_key(l)[1], m.group(3), m.group(4))
+            for l in dn if (m := DONE_RE.match(l)) and m.group(3) >= since]
+    dropped = [(m.group(1), task_key(l)[1], m.group(3), m.group(4))
+               for l in dn if (m := DROP_RE.match(l)) and m.group(3) >= since]
     print(f"## Recap since {since}\n")
     if done:
         print("### Done\n")
@@ -733,17 +1044,34 @@ def git_state():
 def cmd_handoff(a):
     need_kb()
     guard(a.changed, a.in_progress, a.blockers, a.next)
-    ot = open_tasks()
+    event_id = uuid.uuid5(uuid.NAMESPACE_URL, "dev-kit:handoff:" + a.request_id).hex if a.request_id else None
+    reply = "STATUS.md rewritten; handoff appended to session log"
+    if event_id:
+        request = recorded_request(event_id)
+        if request:
+            if request != request_signature(a):
+                sys.exit("handoff --request-id was already used for a different handoff")
+            print("Handoff already recorded")
+            return
+    op, dn = read_tasks()
+    if a.task:
+        find_task(a.task, op + dn)
+    ot = [line for line in op if TASK_RE.match(line)]
     g = git_state()
     gline = f"Git: branch {g[0]} @ {g[1]}, {g[2]} uncommitted file(s)\n\n" if g else ""
-    save(ROOT / "STATUS.md",
-        f"# Status (ephemeral — rewritten at each handoff)\n\nLast handoff: {TODAY} {now()}\n\n{gline}"
-        f"## Changed this session\n\n{a.changed}\n\n## In progress\n\n{a.in_progress or 'nothing'}\n\n"
-        f"## Blockers\n\n{a.blockers or 'none'}\n\n## Next step\n\n{a.next}\n\n"
-        f"## Open tasks at handoff ({len(ot)})\n\n" + ("\n".join(ot) or "none") + "\n")
-    append_session(f"\n### Handoff {now()}\n- changed: {a.changed}\n- in progress: "
-                   f"{a.in_progress or 'nothing'}\n- blockers: {a.blockers or 'none'}\n- next: {a.next}\n")
-    print("STATUS.md rewritten; handoff appended to session log")
+    task_meta = f"Task: {a.task}\n\n" if a.task else ""
+    timestamp = now()
+    contents = (f"# Status (ephemeral — rewritten at each handoff)\n\nLast handoff: {TODAY} {timestamp}\n\n"
+                f"{gline}{task_meta}## Changed this session\n\n{a.changed}\n\n"
+                f"## In progress\n\n{a.in_progress or 'nothing'}\n\n"
+                f"## Blockers\n\n{a.blockers or 'none'}\n\n## Next step\n\n{a.next}\n\n"
+                f"## Open tasks at handoff ({len(ot)})\n\n" + ("\n".join(ot) or "none") + "\n")
+    link = f" ({a.task})" if a.task else ""
+    event = (f"\n### Handoff {timestamp}{link}\n- changed: {a.changed}\n- in progress: "
+             f"{a.in_progress or 'nothing'}\n- blockers: {a.blockers or 'none'}\n- next{link}: {a.next}")
+    status = ROOT / "STATUS.md"
+    before = status.read_text() if status.exists() else None
+    write_change(a, "STATUS.md", before, contents, event, reply, event_id=event_id)
 
 
 def main():
@@ -752,14 +1080,17 @@ def main():
     s.add_parser("init", help="create the kit skeleton and topic files (idempotent)").set_defaults(f=cmd_init)
     s.add_parser("where", help="print the kit path").set_defaults(f=lambda a: print(ROOT))
     x = s.add_parser("load", help="status, open tasks, recent log, hypotheses, knowledge index")
-    x.add_argument("--tail", type=int, default=25)
+    x.add_argument("--brief", action="store_true", help="bounded read-only summary for resuming work")
+    x.add_argument("--task", help="with --brief, focus on this task ID")
+    x.add_argument("--tail", type=int, default=25, metavar="N",
+                   help="latest log lines (default: 25, capped at 10 with --brief, 0 omits the log)")
     x.set_defaults(f=cmd_load)
     x = s.add_parser("log", help="append a timestamped entry to today's session log")
     x.add_argument("text")
     x.add_argument("--kind", default="progress",
                    choices=["progress", "finding", "hypothesis", "confirmed", "refuted", "blocker"])
-    x.add_argument("--resolves", help="confirmed/refuted: the H-n id being settled")
-    x.add_argument("--task", help="T-nnn this entry is about; `task show` collects them")
+    x.add_argument("--resolves", help="confirmed/refuted: the hypothesis ID being settled")
+    x.add_argument("--task", help="task ID this entry is about")
     x.set_defaults(f=cmd_log)
     x = s.add_parser("task", help="add | start | done | drop | list | show | move")
     x.add_argument("action", choices=["add", "start", "done", "drop", "list", "show", "move"])
@@ -768,7 +1099,9 @@ def main():
     x.add_argument("--before", help="move: just before this open task id")
     x.add_argument("--evidence", help="done: verification evidence; drop: reason")
     x.add_argument("--parent", help="add: id of the task this was discovered from")
+    x.add_argument("--request-id", help="add: reuse this unique token to retry the same task creation")
     x.add_argument("--all", action="store_true", help="list: include done history")
+    x.add_argument("--read-only", action="store_true", help="list/show: skip writing task merge repairs")
     x.set_defaults(f=cmd_task)
     x = s.add_parser("note", help="add a verified durable fact to knowledge/<topic>.md")
     x.add_argument("topic", help="architecture, design, security, production, setup, conventions, gotchas, or new")
@@ -793,6 +1126,7 @@ def main():
     x.set_defaults(f=cmd_show)
     x = s.add_parser("search", help="case-insensitive search across the whole kit")
     x.add_argument("term")
+    x.add_argument("--limit", type=int, metavar="N", help="print at most N matches")
     x.set_defaults(f=cmd_search)
     x = s.add_parser("decision", help="new TITLE | supersede OLD_NUM NEW_NUM")
     x.add_argument("action", choices=["new", "supersede"])
@@ -806,12 +1140,40 @@ def main():
     x.add_argument("--changed", required=True)
     x.add_argument("--in-progress", dest="in_progress")
     x.add_argument("--blockers")
+    x.add_argument("--task", help="task ID this handoff is about")
+    x.add_argument("--request-id", help="reuse this unique token to retry the same handoff")
     x.add_argument("--next", required=True, help="the exact next step to resume")
     x.set_defaults(f=cmd_handoff)
     a = p.parse_args()
-    if a.cmd == "task" and a.action != "list" and not a.text:
-        p.error(f"task {a.action} needs text or id")
+    if a.cmd == "load" and a.tail < 0:
+        p.error("--tail must be 0 or greater")
+    if a.cmd == "load" and a.task and not a.brief:
+        p.error("load --task requires --brief")
+    if a.cmd == "search" and a.limit is not None and a.limit < 1:
+        p.error("--limit must be at least 1")
+    if a.cmd == "handoff" and a.request_id is not None and not a.request_id.strip():
+        p.error("--request-id needs a nonempty token")
+    if a.cmd == "task":
+        if a.action != "list" and not a.text:
+            p.error(f"task {a.action} needs text or id")
+        if a.read_only and a.action not in ("list", "show"):
+            p.error("--read-only applies to task list and task show")
+        if a.request_id is not None and (a.action != "add" or not a.request_id.strip()):
+            p.error("--request-id needs a nonempty token and applies to task add")
     with locked():
+        pending = ROOT / PENDING_CHANGE
+        if pending.exists():
+            read_only = (a.cmd in ("where", "show", "search", "check") or (a.cmd == "load" and a.brief)
+                         or (a.cmd == "task" and a.read_only))
+            if read_only:
+                print("A write was interrupted. Run `load` or retry the write to recover it.", file=sys.stderr)
+            else:
+                change = read_pending_change(pending)
+                finish_change(change)
+                if request_signature(a) == change["request"]:
+                    print(change["reply"])
+                    return
+                print(f"Recovered an interrupted write to {change['target']}.", file=sys.stderr)
         a.f(a)
 
 
