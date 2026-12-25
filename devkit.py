@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from pathlib import Path
 
 try:
@@ -64,17 +64,28 @@ SECRET_PATTERNS = [
     r"\bgithub_pat_[A-Za-z0-9_]{20,}", r"\bsk-[A-Za-z0-9_-]{20,}", r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
     r"\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}",
 ]
-# `password: X` style: blocked only when X looks like a value, not a description or a reference.
-KV_RE = re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|client[_-]?secret)"
-                   r"\b\s*[:=]\s*['\"]?([^\s'\",;]+)")
+# `password: X` style, including prefixed names (DB_PASSWORD) and quoted or Markdown-styled ones.
+# Blocked only when X looks like a value, not a description or a reference.
+KV_RE = re.compile(r"(?i)(?<![\w-])([\w-]*(?:password|passwd|pwd|secret|token|(?:api|private|access|secret)[_-]?key))"
+                   r"['\"`*]*\s*[:=]\**\s*['\"]?([^\s'\",;]+)")
+REFERENCE_RE = re.compile("|".join([
+    r"[A-Z][A-Z0-9_]*",                             # ENV_VAR_NAME
+    r"[A-Za-z][a-z]*(?:-[a-z]+)*",                  # plain words: required, bcrypt-hashed, Bearer
+    r"[<\[{].*",                                    # <placeholder>, [redacted], {{template}}
+    r"\$[({]?[A-Za-z_].*",                          # $VAR, ${VAR}, $(command)
+    r"[A-Za-z_][\w.]*[\[(].*",                      # os.environ[...], getenv(...)
+    r"(?:arn:|[a-z][a-z0-9+-]*://).*",              # arn:aws:secretsmanager:..., op://vault/item
+    r"(?:\.|[A-Za-z_-]+\.)(?:[\w-]+\.)*[A-Za-z_-]+",  # settings.DB_PASSWORD, config.oauth2.secret, .npmrc
+    r"[\w.-]+\.(?:pem|key|p8|p12|pfx|jks|json|ya?ml|toml|env)",  # key and config files
+]))
 URL_CRED_RE = re.compile(r"://[^/\s:@]+:([^/\s@]+)@([^/\s:]+)")
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"}
 
 
 def find_git_root(cwd):
     try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True,
-                             text=True, check=True).stdout.strip()
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, check=True,
+                             encoding="utf-8", errors="surrogateescape").stdout.strip()
         return Path(top).resolve()
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -110,16 +121,18 @@ def need_kb(*, suggest_init=True):
 
 
 def _is_value(v: str) -> bool:
-    """True if v looks like an actual credential rather than prose or a pointer to one."""
-    if len(v) < 6:
+    """True if v looks like an actual credential rather than prose or a pointer to one.
+
+    When unsure, say yes: a refused note can be reworded, but a committed secret has to be rotated."""
+    if len(v) < 6 or not re.search(r"\w", v):
         return False
-    if re.search(r"[.\[\](<>${}/]", v):                 # settings.X, os.environ[..], ${VAR}, <placeholder>, vault/path
+    v = v.strip("`*").rstrip(".)`*")                     # Markdown styling, end of sentence
+    if re.search(r"[./]", v):
+        v = re.sub(r"(?::|#L)\d+$", "", v)               # config/auth.py:12
+    if REFERENCE_RE.fullmatch(v):
         return False
-    if re.fullmatch(r"[A-Z][A-Z0-9_]*", v):              # ENV_VAR_NAME
-        return False
-    if re.fullmatch(r"[A-Za-z][a-z]*(-[a-z]+)*", v):     # plain words: required, bcrypt-hashed, Bearer
-        return False
-    return True
+    # vault/path or a file path. Base64 keys contain slashes too, but mix capitals and digits.
+    return "/" not in v or any(re.search(r"[A-Z]", s) and re.search(r"\d", s) for s in v.split("/"))
 
 
 def secret_reason(t: str):
@@ -153,13 +166,21 @@ def slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
 
 
+def read(p: Path) -> str:
+    """Kit files are committed and shared, so they are UTF-8 whatever this machine's locale is."""
+    try:
+        return p.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        sys.exit(f"{p} is not valid UTF-8. Convert it to UTF-8, then retry.")
+
+
 def save(p: Path, text: str):
     """Atomic write: a crash mid-write never leaves a truncated file."""
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".devkit-tmp-{uuid.uuid4().hex}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
-        with os.fdopen(fd, "w", newline="\n") as output:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
             output.write(text)
         os.replace(tmp, p)
     finally:
@@ -185,13 +206,13 @@ def write_if_missing(p: Path, text: str):
 def append_session(line: str):
     p = ROOT / "sessions" / f"{TODAY}.md"
     write_if_missing(p, f"# Session log {TODAY}\n\n")
-    with p.open("a") as f:
+    with p.open("a", encoding="utf-8") as f:
         f.write(line.rstrip() + "\n")
 
 
 def ignore_pending_change():
     ignore = ROOT / ".gitignore"
-    text = ignore.read_text() if ignore.exists() else ""
+    text = read(ignore) if ignore.exists() else ""
     entries = [entry for entry in ("/.devkit/", ".devkit-tmp-*") if entry not in text.splitlines()]
     if entries:
         newline = "\n" if text and not text.endswith("\n") else ""
@@ -209,7 +230,7 @@ def request_signature(a):
 
 def read_pending_change(path):
     try:
-        change = json.loads(path.read_text())
+        change = json.loads(read(path))
         fields = ("target", "contents", "event", "id", "day", "request", "reply")
         if not all(isinstance(change[field], str) for field in fields):
             raise ValueError("invalid fields")
@@ -229,7 +250,7 @@ def read_pending_change(path):
 def finish_change(change):
     """Replay one pending state change and append its audit event exactly once under the kit lock."""
     target = ROOT / change["target"]
-    current = digest(target.read_text()) if target.exists() else None
+    current = digest(read(target)) if target.exists() else None
     if current != digest(change["contents"]):
         if current != change["before"]:
             sys.exit(f"Cannot recover {target.name}: the file changed after the write started. "
@@ -239,7 +260,7 @@ def finish_change(change):
     marker = f' <!-- devkit event {change["id"]} {change["request"]} -->'
     day = change["day"]
     log = ROOT / "sessions" / f"{day}.md"
-    text = log.read_text() if log.exists() else f"# Session log {day}\n\n"
+    text = read(log) if log.exists() else f"# Session log {day}\n\n"
     if marker + "\n" not in text:
         newline = "\n" if text and not text.endswith("\n") else ""
         save(log, text + newline + change["event"].rstrip() + marker + "\n")
@@ -260,7 +281,7 @@ def write_change(a, target, before, contents, event, reply, *, event_id=None):
 
 def recorded_request(event_id):
     for path in sorted((ROOT / "sessions").glob("*.md"), reverse=True):
-        for line in path.read_text().splitlines():
+        for line in read(path).splitlines():
             match = EVENT_MARKER.search(line)
             if match and match["id"] == event_id:
                 return match["request"]
@@ -302,11 +323,96 @@ def warn_branch_mismatch(status):
               "Its next step may not apply here.\n")
 
 
+def numbered_decisions():
+    return sorted((ROOT / "decisions").glob("[0-9][0-9][0-9][0-9]-*.md"))
+
+
+def find_decision(ref):
+    """The one record with this number, file name or path; exits if there is none or a merge left several."""
+    if re.fullmatch(r"[0-9]+", ref):
+        matches = [p for p in numbered_decisions() if int(p.name[:4]) == int(ref)]
+    else:
+        matches = [p for p in numbered_decisions() if Path(ref).name in (p.name, p.stem)]
+    if not matches:
+        sys.exit(f"no decision {ref}; see: devkit.py load")
+    if len(matches) > 1:
+        sys.exit(f"decision {ref} is ambiguous: {', '.join(p.name for p in matches)}. Pass the file name instead.")
+    return matches[0]
+
+
+def warn_ambiguous_decisions():
+    counts = Counter(p.name[:4] for p in numbered_decisions())
+    ambiguous = [number for number, count in sorted(counts.items()) if count > 1]
+    if ambiguous:
+        print(f"Decision numbers used more than once ({len(ambiguous)}): {', '.join(ambiguous[:BRIEF_ITEMS])}. "
+              "Refer to those records by file name.", file=sys.stderr)
+
+
 def decision_summary(p):
-    txt = p.read_text()
+    txt = read(p)
     status = re.search(r"^Status:\s*(.+)$", txt, re.M)
     todo = "  <- unfinished: still has TODO" if re.search(r"^TODO", txt, re.M) else ""
     return f"{p.name}  [{status.group(1) if status else '?'}]{todo}"
+
+
+CONFLICT_RE = re.compile(r"^<{7}(?: (?P<ours_name>[^\n]*))?\n(?P<ours>.*?)(?:^\|{7}[^\n]*\n.*?)?"
+                         r"^={7}\n(?P<theirs>.*?)^>{7}(?: (?P<theirs_name>[^\n]*))?(?:\n|\Z)", re.M | re.S)
+LOGGED_HANDOFF_RE = re.compile(
+    rf"^- changed: (?P<changed>.*?)\n- in progress: (?P<progress>.*?)\n- blockers: (?P<blockers>.*?)\n"
+    rf"- next(?: \((?P<task>{TASK_ID})\))?: (?P<next>.*?)"
+    r"(?= <!-- devkit event |\n- \d{2}:\d{2} |\n- changed: |\n+### Handoff |\s*\Z)", re.M | re.S)
+HANDOFF_FIELDS = {"Next step": "next", "Blockers": "blockers", "In progress": "progress",
+                  "Changed this session": "changed"}
+
+
+def split_status(status):
+    """-> (text above the first heading, {heading: text})."""
+    pieces = re.split(r"^## ([^\n]+)\n", status, flags=re.M)
+    return pieces[0], dict(zip(pieces[1::2], pieces[2::2]))
+
+
+def logged_handoffs(day, minute):
+    log = ROOT / "sessions" / f"{day}.md"
+    text = read(log) if log.exists() else ""
+    found = []
+    for match in LOGGED_HANDOFF_RE.finditer(text):
+        # A union merge leaves one heading above two handoffs from the same minute: use the nearest one.
+        headings = re.findall(r"^### Handoff (\d{2}:\d{2})", text[:match.start()], re.M)
+        if headings and headings[-1] == minute:
+            found.append(match)
+    return found
+
+
+def conflicted_handoffs(status):
+    """-> [(side, lines)] for the two handoffs in a conflicted STATUS.md, or [] without a conflict.
+
+    Sections that Git merged cleanly mix the two handoffs, so take each one whole from the session log."""
+    conflict = CONFLICT_RE.search(status)
+    if not conflict:
+        return []
+    sides = []
+    for side in ("ours", "theirs"):
+        metadata, sections = split_status(CONFLICT_RE.sub(lambda m: m[side], status))
+        lines = [line for line in metadata.splitlines() if line.startswith(("Last handoff: ", "Git: "))]
+        stamp = re.search(r"^Last handoff: (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})$", metadata, re.M)
+        logged = logged_handoffs(*stamp.groups()) if stamp else []
+        if logged:
+            entry = max(logged, key=lambda m: sum(one_line(m[key]) == one_line(sections.get(field, ""))
+                                                  for field, key in HANDOFF_FIELDS.items()))
+            if entry["task"]:
+                lines.append(f"Task: {entry['task']}")
+            lines += [f"{field}: {one_line(entry[key])}" for field, key in HANDOFF_FIELDS.items()]
+        else:
+            lines.append("No matching handoff in sessions/. Read STATUS.md.")
+        sides.append((conflict[f"{side}_name"] or side, lines))
+    return sides
+
+
+def print_conflicted_handoffs(sides):
+    print("!!! STATUS.md has unresolved merge conflicts. Both handoffs are below. "
+          "After choosing the next step, run `handoff` to replace the file.\n")
+    for side, lines in sides:
+        print_preview(f"Handoff from {side}", lines, "Read sessions/ for the full handoff.")
 
 
 BRIEF_ITEMS = 10
@@ -332,21 +438,23 @@ def load_brief(tail, requested_task):
     need_kb(suggest_init=False)
     print(f"=== dev-kit: {ROOT}\n")
     status_path = ROOT / "STATUS.md"
-    status = status_path.read_text() if status_path.is_file() else ""
-    pieces = re.split(r"^## ([^\n]+)\n", status, flags=re.M)
-    metadata = pieces[0]
+    status = read(status_path) if status_path.is_file() else ""
+    conflicts = conflicted_handoffs(status)
+    metadata, sections = split_status("" if conflicts else status)
     linked_task = re.search(rf"^Task: ({TASK_ID})$", metadata, re.M)
     handoff_task = linked_task.group(1) if linked_task else None
     selected_task = requested_task or handoff_task
     warn_branch_mismatch(metadata)
-    sections = dict(zip(pieces[1::2], pieces[2::2]))
     handoff = [line for line in metadata.splitlines() if line.startswith(("Last handoff: ", "Git: ", "Task: "))]
     if not requested_task or requested_task == handoff_task:
-        fields = ("Next step", "Blockers", "In progress", "Changed this session")
-        handoff.extend(f"{field}: {one_line(sections[field])}" for field in fields if sections.get(field, "").strip())
+        handoff.extend(f"{field}: {one_line(sections[field])}" for field in HANDOFF_FIELDS
+                       if sections.get(field, "").strip())
     elif handoff:
         handoff.append("The latest handoff has a different focus. Read STATUS.md for its details.")
-    print_preview("Handoff", handoff, "Read STATUS.md for the full handoff.")
+    if conflicts:
+        print_conflicted_handoffs(conflicts)
+    else:
+        print_preview("Handoff", handoff, "Read STATUS.md for the full handoff.")
 
     op, dn = read_tasks()
     warn_task_repairs(op, dn)
@@ -389,14 +497,14 @@ def load_brief(tail, requested_task):
     if logs:
         count = min(tail, BRIEF_ITEMS)
         path = logs[-1]
-        with path.open() as log:
-            recent = list(deque(log, maxlen=count + 1))
+        recent = read(path).splitlines()[-(count + 1):]
         print_preview(f"Last session log: {path.name}",
-                      [EVENT_MARKER.sub("", line.rstrip("\r\n")) for line in recent[-count:]],
+                      [EVENT_MARKER.sub("", line) for line in recent[-count:]],
                       f"Read sessions/{path.name} for the full log.", omitted=len(recent) > count)
 
     topics = sorted(p.stem for p in (ROOT / "knowledge").glob("*.md"))
     print_preview("Knowledge topics (`show TOPIC`)", topics, "Browse knowledge/ for all topics.")
+    warn_ambiguous_decisions()
     decisions = sorted((ROOT / "decisions").glob("*.md"), reverse=True)
     print_preview("Decisions", [decision_summary(p) for p in decisions[:BRIEF_ITEMS]],
                   "Browse decisions/ for the full records.", omitted=len(decisions) > BRIEF_ITEMS)
@@ -409,14 +517,19 @@ def cmd_load(a):
     need_kb()
     heal_tasks()
     print(f"=== dev-kit: {ROOT}\n")
-    status = (ROOT / "STATUS.md").read_text().split("\n## Open tasks at handoff")[0]  # live list follows
-    print(status.strip(), "\n")
-    warn_branch_mismatch(status)
+    status = read(ROOT / "STATUS.md")
+    conflicts = conflicted_handoffs(status)
+    if conflicts:
+        print_conflicted_handoffs(conflicts)
+    else:
+        status = status.split("\n## Open tasks at handoff")[0]  # live list follows
+        print(status.strip(), "\n")
+        warn_branch_mismatch(status)
     print("=== Open tasks")
     print("\n".join(open_tasks()) or "(none)", "\n")
     logs = sorted((ROOT / "sessions").glob("*.md")) if a.tail else []
     if logs:
-        lines = logs[-1].read_text().splitlines()
+        lines = read(logs[-1]).splitlines()
         print(f"=== Last session log: {logs[-1].name} (last {a.tail} lines)")
         print("\n".join(EVENT_MARKER.sub("", line) for line in lines[-a.tail:]), "\n")
     hypotheses, resolved = hypothesis_state(session_entries())
@@ -427,11 +540,12 @@ def cmd_load(a):
         print("\n".join(line for _, line in hyp), "\n")
     print("=== Knowledge (entries per topic; read the ones relevant to your task with `show <topic>`)")
     for p in sorted((ROOT / "knowledge").glob("*.md")):
-        txt = p.read_text()
+        txt = read(p)
         n = bullets(txt)
         dates = re.findall(r"_\((\d{4}-\d{2}-\d{2})", txt)
         info = "<- empty" if n == 0 else f"latest entry {max(dates)}" if dates else ""
         print(f"  {p.stem:<14} {n:>3} entries   {info}")
+    warn_ambiguous_decisions()
     decs = sorted((ROOT / "decisions").glob("*.md"))
     if decs:
         print("\n=== Decisions")
@@ -450,7 +564,7 @@ LOG_ENTRY_RE = re.compile(rf"^- \d{{2}}:\d{{2}} (?:\[(?P<kind>[A-Z]+)(?: (?P<hyp
 
 def session_entries():
     for p in sorted((ROOT / "sessions").glob("*.md")):
-        for line in p.read_text().splitlines():
+        for line in read(p).splitlines():
             yield p.stem, EVENT_MARKER.sub("", line)
 
 
@@ -526,7 +640,7 @@ DONE_EVENT_RE = re.compile(rf"^- (\d{{2}}:\d{{2}}) task done ({TASK_ID}); eviden
 
 def read_tasks(text=None):
     """-> (open_lines, done_lines). Non-task lines inside a section are kept in place."""
-    text = (ROOT / "TASKS.md").read_text() if text is None else text
+    text = read(ROOT / "TASKS.md") if text is None else text
     op, dn, cur = [], [], None
     for l in text.splitlines():
         if l.strip() == "## Open":
@@ -716,7 +830,7 @@ def cmd_task(a):
     need_kb(suggest_init=not a.read_only)
     if not a.read_only:
         heal_tasks()
-    before = (ROOT / "TASKS.md").read_text()
+    before = read(ROOT / "TASKS.md")
     op, dn = read_tasks(before)
     if a.read_only:
         warn_task_repairs(op, dn)
@@ -785,7 +899,7 @@ def cmd_task(a):
 def cmd_note(a):
     need_kb()
     a.text, a.source = one_line(a.text), one_line(a.source)
-    guard(a.text, a.source)
+    guard(a.text, a.source, a.section)
     key = slug(a.topic)
     p = ROOT / "knowledge" / f"{key}.md"
     if not p.exists():
@@ -794,7 +908,7 @@ def cmd_note(a):
     write_if_missing(p, topic_template(key))
     section = a.section
     entry = f"- {a.text} _({TODAY}{'; ' + a.source if a.source else ''})_"
-    lines = p.read_text().rstrip("\n").split("\n")
+    lines = read(p).rstrip("\n").split("\n")
     if a.replace:
         i = find_entry(p, lines, a.replace)
         old = lines[i]
@@ -856,7 +970,7 @@ def cmd_forget(a):
     p = ROOT / "knowledge" / f"{key}.md"
     if not p.exists():
         sys.exit(f"no topic {a.topic}")
-    lines = p.read_text().rstrip("\n").split("\n")
+    lines = read(p).rstrip("\n").split("\n")
     i = find_entry(p, lines, a.match)
     old = lines.pop(i)
     save(p, "\n".join(lines) + "\n")
@@ -878,14 +992,14 @@ def stale_refs():
     pkg = PROJECT / "package.json"
     if pkg.exists():
         try:
-            scripts = set(json.loads(pkg.read_text()).get("scripts", {}))
+            scripts = set(json.loads(pkg.read_text(encoding="utf-8")).get("scripts", {}))
         except ValueError:
             pass
     out = []
     for p in sorted((ROOT / "knowledge").glob("*.md")):  # not STATUS/logs: they rightly name removed files
-        for n, l in enumerate(p.read_text().splitlines(), 1):
+        for n, l in enumerate(read(p).splitlines(), 1):
             missing = [m for m in PATH_RE.findall(re.sub(r"\S+://\S+", "", l))
-                       if "*" not in m and not (PROJECT / m.lstrip("./")).exists()
+                       if "*" not in m and not (PROJECT / re.sub(r"^(?:\.\.?/)+", "", m)).exists()
                        and not (PROJECT / "node_modules" / m).exists()]  # package paths like expo/x.js
             if missing:
                 out.append((p, n, "missing path " + ", ".join(sorted(set(missing))), l))
@@ -913,7 +1027,7 @@ def cmd_show(a):
     p = ROOT / "knowledge" / f"{slug(a.topic)}.md"
     if not p.exists():
         sys.exit(f"no topic {a.topic}; topics: " + ", ".join(x.stem for x in (ROOT / 'knowledge').glob('*.md')))
-    print(p.read_text())
+    print(read(p))
 
 
 def cmd_search(a):
@@ -921,7 +1035,7 @@ def cmd_search(a):
     rx = re.compile(re.escape(a.term), re.I)
     hits = 0
     for p in sorted(ROOT.rglob("*.md")):
-        for n, line in enumerate(p.read_text().splitlines(), 1):
+        for n, line in enumerate(read(p).splitlines(), 1):
             line = EVENT_MARKER.sub("", line)
             if rx.search(line):
                 if hits == a.limit:
@@ -941,7 +1055,7 @@ def cmd_decision(a):
     if a.action == "new":
         a.title = one_line(a.title)
         guard(a.title)
-        n = max((int(p.name[:4]) for p in d.glob("[0-9][0-9][0-9][0-9]-*.md")), default=0) + 1
+        n = max((int(p.name[:4]) for p in numbered_decisions()), default=0) + 1
         p = d / f"{n:04d}-{slug(a.title)[:50]}.md"
         save(p, f"# {n:04d}. {a.title}\n\nDate: {TODAY}\nStatus: {a.status}\n\n"
                      "## Context\n\nTODO: what forced the decision.\n\n"
@@ -950,21 +1064,25 @@ def cmd_decision(a):
         append_session(f"- {now()} decision recorded {p.name}")
         print(p)
         return
-    if not (a.title.isdigit() and a.new and a.new.isdigit()):
-        sys.exit("usage: decision supersede OLD_NUMBER NEW_NUMBER   (e.g. decision supersede 1 2)")
-    old = next(d.glob(f"{int(a.title):04d}-*.md"), None)
-    new = next(d.glob(f"{int(a.new):04d}-*.md"), None)
-    if not old or not new:
-        sys.exit("both decision numbers must exist; see: devkit.py load")
+    if not a.new:
+        sys.exit("usage: decision supersede OLD NEW   (numbers or file names, e.g. decision supersede 1 2)")
     a.reason = one_line(a.reason)
+    guard(a.reason)
+    old, new = find_decision(a.title), find_decision(a.new)
     txt = re.sub(r"^Status:.*$", f"Status: superseded by {new.name} ({TODAY})",
-                 old.read_text(), count=1, flags=re.M)
+                 read(old), count=1, flags=re.M)
     if a.reason:
         txt += f"\n## Superseded\n\n{a.reason}\n"
     save(old, txt)
-    nt = new.read_text()
-    if "Supersedes:" not in nt:
-        save(new, re.sub(r"^(Status:.*)$", rf"\1\nSupersedes: {old.name}", nt, count=1, flags=re.M))
+    nt = read(new)
+    head, heading, body = nt.partition("\n## ")
+    link = re.search(r"^Supersedes:(.*)$", head, re.M)
+    if not link:
+        head = re.sub(r"^Status:.*$", lambda m: f"{m[0]}\nSupersedes: {old.name}", head, count=1, flags=re.M)
+    elif old.name not in [name.strip() for name in link[1].split(",")]:
+        head = f"{head[:link.end()].rstrip()}, {old.name}{head[link.end():]}"
+    if head + heading + body != nt:
+        save(new, head + heading + body)
     append_session(f"- {now()} decision {old.name} superseded by {new.name}: {a.reason or ''}")
     print(f"{old.name} -> superseded by {new.name}")
 
@@ -996,7 +1114,7 @@ def cmd_recap(a):
         print()
     decs = []
     for p in sorted((ROOT / "decisions").glob("*.md")):
-        txt = p.read_text()
+        txt = read(p)
         d = re.search(r"^Date:\s*(\S+)", txt, re.M)
         if d and d.group(1) >= since:
             st = re.search(r"^Status:\s*(.+)$", txt, re.M)
@@ -1005,7 +1123,7 @@ def cmd_recap(a):
         print("### Decisions\n\n" + "\n".join(decs) + "\n")
     facts = []
     for p in sorted((ROOT / "knowledge").glob("*.md")):
-        for l in p.read_text().splitlines():
+        for l in read(p).splitlines():
             d = re.search(r"_\((\d{4}-\d{2}-\d{2})", l)
             if l.startswith("- ") and d and d.group(1) >= since:
                 facts.append(f"- {p.stem}: {re.sub(r' _[(].*[)]_$', '', l[2:])}")
@@ -1023,8 +1141,8 @@ def cmd_recap(a):
 def git(*args):
     """Output of a git command in the project, or None outside a repo / without git."""
     try:
-        return subprocess.run(["git", "-C", str(PROJECT), *args], capture_output=True, text=True,
-                              check=True).stdout.strip()
+        return subprocess.run(["git", "-C", str(PROJECT), *args], capture_output=True, check=True,
+                              encoding="utf-8", errors="replace").stdout.strip()
     except Exception:
         return None
 
@@ -1070,7 +1188,7 @@ def cmd_handoff(a):
     event = (f"\n### Handoff {timestamp}{link}\n- changed: {a.changed}\n- in progress: "
              f"{a.in_progress or 'nothing'}\n- blockers: {a.blockers or 'none'}\n- next{link}: {a.next}")
     status = ROOT / "STATUS.md"
-    before = status.read_text() if status.exists() else None
+    before = read(status) if status.exists() else None
     write_change(a, "STATUS.md", before, contents, event, reply, event_id=event_id)
 
 
@@ -1128,10 +1246,10 @@ def main():
     x.add_argument("term")
     x.add_argument("--limit", type=int, metavar="N", help="print at most N matches")
     x.set_defaults(f=cmd_search)
-    x = s.add_parser("decision", help="new TITLE | supersede OLD_NUM NEW_NUM")
+    x = s.add_parser("decision", help="new TITLE | supersede OLD NEW")
     x.add_argument("action", choices=["new", "supersede"])
-    x.add_argument("title", help="new: title; supersede: old number")
-    x.add_argument("new", nargs="?", help="supersede: new number")
+    x.add_argument("title", help="new: title; supersede: old number or file name")
+    x.add_argument("new", nargs="?", help="supersede: new number or file name")
     x.add_argument("--status", default="accepted", choices=["accepted", "proposed"],
                    help="new: 'proposed' when the user still has to sign off")
     x.add_argument("--reason", help="supersede: why the approach changed")
@@ -1145,6 +1263,8 @@ def main():
     x.add_argument("--next", required=True, help="the exact next step to resume")
     x.set_defaults(f=cmd_handoff)
     a = p.parse_args()
+    if any(isinstance(value, str) and re.search("[\ud800-\udfff]", value) for value in vars(a).values()):
+        p.error("arguments must be valid UTF-8 text")  # refused here, before a write that could never finish
     if a.cmd == "load" and a.tail < 0:
         p.error("--tail must be 0 or greater")
     if a.cmd == "load" and a.task and not a.brief:
@@ -1178,4 +1298,6 @@ def main():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     main()

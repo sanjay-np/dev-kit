@@ -84,3 +84,28 @@ cp -R ../dev-kit/references "$skill_dir/"
 ```
 
 For Claude Code, use `.claude/skills/dev-kit` as `skill_dir`. To create a kit, ask the agent to set up DevKit or to track progress across sessions. For an existing kit, ask, “Use dev-kit to load this project’s context and summarize the next step.” See the [skill workflow](SKILL.md) for guidance on recording findings and leaving handoffs.
+
+### Load the kit automatically in Claude Code
+
+By default, the agent decides when to use the skill. To give it the latest handoff at the start of every session, add this optional [`SessionStart` hook](https://code.claude.com/docs/en/hooks#sessionstart) to `.claude/settings.json` in your project. If the file already has a `hooks` section, add the `SessionStart` entry to it.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && if [ -f docs/dev-kit/TASKS.md ]; then python3 .claude/skills/dev-kit/devkit.py load --brief 2>&1; fi",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The hook expects the skill in `.claude/skills/dev-kit/` and the kit in `docs/dev-kit/`, and prints nothing if the project has no kit. `load --brief` only reads the kit. Commit `.claude/settings.json` to share the hook with your team, or use `.claude/settings.local.json` to keep it to yourself. The command needs a POSIX shell.

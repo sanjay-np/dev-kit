@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -362,6 +362,167 @@ class DevKitCLI(unittest.TestCase):
         events = "".join(p.read_text() for p in (self.kit / "sessions").glob("*.md"))
         self.assertEqual(events.count(f"task moved {modern} to top"), 1)
         self.assertEqual(events.count(f"task dropped {modern};"), 1)
+
+    def test_secret_guard_separates_values_from_references(self):
+        refused = ["password: hunter2abc", "DB_PASSWORD=hunter2abc", "dbPassword: hunter2abc",
+                   "DJANGO_SECRET_KEY=x9$k2mfq81", "password: p4ss.word99", "password: p4$$word99",
+                   "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                   '{"password": "hunter2abc"}', "`API_TOKEN`: `hunter2abc`", "**Password:** hunter2abc.",
+                   "password: Summer!", "password: p4`ss9"]
+        allowed = ["DB_PASSWORD is set in the deploy environment", "DB_PASSWORD: required.", "password: bcrypt-hashed",
+                   "password=settings.DB_PASSWORD", "client_secret: config.oauth2.secret", "token = process.env.API_TOKEN",
+                   'API_KEY=os.environ["API_KEY"]', "API_KEY=${API_KEY}", "API_KEY=$API_KEY", "token: <your-token-1>",
+                   "secret: vault/prod/db1", "DB_PASSWORD: /run/secrets/db_password", "secret: op://prod/db1/password",
+                   "secret: arn:aws:secretsmanager:us-east-1:123456789012:secret:Prod1", "private_key: AuthKey_1.p8",
+                   "token: `config/auth.py:12`", "token_count: 200000"]
+        for text in refused:
+            with self.subTest(refused=text):
+                self.assertIsNotNone(devkit.secret_reason(text))
+        for text in allowed:
+            with self.subTest(allowed=text):
+                self.assertIsNone(devkit.secret_reason(text))
+
+    def test_secrets_are_refused_in_supersede_reasons_and_note_sections(self):
+        self.cli("init")
+        self.cli("decision", "new", "Use basic auth")
+        self.cli("decision", "new", "Use SSO")
+        before = self.snapshot()
+        for args in [("decision", "supersede", "1", "2", "--reason", "Leaked DB_PASSWORD=hunter2abc"),
+                     ("note", "setup", "Run the tests", "--section", "DB_PASSWORD=hunter2abc")]:
+            with self.subTest(args=args):
+                self.assertIn("refused", self.cli(*args, code=1).stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_check_resolves_dot_directories_and_relative_prefixes(self):
+        self.cli("init")
+        for name in (".github/workflows/deploy.yml", "src/app.py"):
+            path = self.project / name
+            path.parent.mkdir(parents=True)
+            path.write_text("")
+        self.cli("note", "production", "Deploys run from release branches", "--source", ".github/workflows/deploy.yml")
+        self.cli("note", "architecture", "The entry point is ./src/app.py")
+        self.assertIn("no stale references found", self.cli("check").stdout)
+        self.cli("note", "production", "Rollbacks use .github/workflows/rollback.yml")
+        output = self.cli("check").stdout
+        self.assertIn("missing path .github/workflows/rollback.yml", output)
+        self.assertIn("1 possibly stale line(s)", output)
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required for merge checks")
+    def test_decisions_sharing_a_number_after_a_merge_need_file_names(self):
+        def commit(message):
+            self.git("add", "-A")
+            self.git(*identity, "commit", "--quiet", "-m", message)
+
+        identity = ("-c", "user.name=DevKit Tests", "-c", "user.email=devkit@example.invalid",
+                    "-c", "commit.gpgsign=false")
+        self.git("init", "--quiet")
+        self.git("symbolic-ref", "HEAD", "refs/heads/base")
+        self.cli("init")
+        commit("Start")
+        for branch, title in [("one", "Use Postgres"), ("two", "Use Redis")]:
+            self.git("checkout", "--quiet", "-b", branch, "base")
+            self.cli("decision", "new", title)
+            commit(title)
+        self.git(*identity, "merge", "--quiet", "-m", "Merge", "one")
+        self.cli("decision", "new", "Use SQLite")
+
+        for options in [(), ("--brief",)]:
+            with self.subTest(options=options):
+                self.assertIn("Decision numbers used more than once (1): 0001", self.cli("load", *options).stderr)
+        before = self.snapshot()
+        error = self.cli("decision", "supersede", "1", "2", code=1).stderr
+        self.assertIn("decision 1 is ambiguous: 0001-use-postgres.md, 0001-use-redis.md", error)
+        self.assertIn("no decision 9", self.cli("decision", "supersede", "9", "2", code=1).stderr)
+        self.assertEqual(self.snapshot(), before)
+
+        self.cli("decision", "supersede", "0001-use-postgres.md", "2")
+        decisions = self.kit / "decisions"
+        self.assertIn("Status: superseded by 0002-use-sqlite.md", (decisions / "0001-use-postgres.md").read_text())
+        self.assertIn("Status: accepted", (decisions / "0001-use-redis.md").read_text())
+        self.assertIn("Supersedes: 0001-use-postgres.md", (decisions / "0002-use-sqlite.md").read_text())
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required for merge checks")
+    def test_conflicted_status_shows_each_handoff_from_the_session_log(self):
+        identity = ("-c", "user.name=DevKit Tests", "-c", "user.email=devkit@example.invalid",
+                    "-c", "commit.gpgsign=false")
+
+        def handoff(name, blockers):
+            self.cli("handoff", "--changed", f"Work on {name}", "--blockers", blockers, "--next", f"Continue {name}")
+            self.git("add", "-A")
+            self.git(*identity, "commit", "--quiet", "-m", name)
+
+        self.git("init", "--quiet")
+        self.git("symbolic-ref", "HEAD", "refs/heads/base")
+        self.cli("init")
+        handoff("base", "Shared blocker")
+        self.git("checkout", "--quiet", "-b", "one")
+        handoff("one", "Shared blocker")
+        self.git("checkout", "--quiet", "-b", "two", "base")
+        handoff("two", "Only two is blocked")
+        self.git("checkout", "--quiet", "one")
+
+        for style in ("merge", "diff3"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.git(*identity, "-c", f"merge.conflictStyle={style}", "merge", "two")
+            status = (self.kit / "STATUS.md").read_text(encoding="utf-8")
+            self.assertIn("<<<<<<<", status)
+            for options in [("--tail", "0"), ("--brief", "--tail", "0")]:
+                with self.subTest(style=style, options=options):
+                    output = self.cli("load", *options).stdout
+                    self.assertIn("STATUS.md has unresolved merge conflicts", output)
+                    self.assertNotIn("<<<<<<<", output)
+                    self.assertNotIn("Continue base", output)
+                    ours, theirs = output.split("=== Handoff from HEAD", 1)[1].split("=== Handoff from two", 1)
+                    theirs = theirs.split("===", 1)[0]
+                    for text, name, blocker in [(ours, "one", "Shared blocker"), (theirs, "two", "Only two is blocked")]:
+                        self.assertIn(f"Git: branch {name} @", text)
+                        self.assertIn(f"Next step: Continue {name}", text)
+                        self.assertIn(f"Blockers: {blocker}", text)
+                        self.assertIn(f"Changed this session: Work on {name}", text)
+            if style == "merge":
+                self.git("merge", "--abort")
+
+        self.cli("handoff", "--changed", "Merged two", "--next", "Continue both")
+        resolved = self.cli("load", "--brief").stdout
+        self.assertNotIn("unresolved merge conflicts", resolved)
+        self.assertIn("Next step: Continue both", resolved)
+
+    def test_files_and_output_are_utf8_whatever_the_locale(self):
+        self.env.update(LC_ALL="en_US.ISO8859-1", PYTHONUTF8="0")
+        self.env.pop("PYTHONIOENCODING", None)
+        self.cli("init")
+        (self.kit / "knowledge" / "setup.md").write_bytes("# Setup\n\n- Café — run `make test`\n".encode("utf-8"))
+        task = self.add_task("Review uploads")
+        self.cli("handoff", "--task", task, "--changed", "Reviewed uploads", "--next", "Watch staging")
+        for options in [(), ("--brief",)]:
+            self.cli("load", *options)
+        shown = subprocess.run([sys.executable, str(CLI), "show", "setup"], cwd=self.project, env=self.env,
+                               check=True, capture_output=True).stdout
+        self.assertIn("Café — run", shown.decode("utf-8"))
+        self.assertIn(f"{task} Review uploads · added", (self.kit / "TASKS.md").read_text(encoding="utf-8"))
+        self.assertIn("(ephemeral —", (self.kit / "STATUS.md").read_text(encoding="utf-8"))
+
+        (self.kit / "knowledge" / "setup.md").write_bytes("- Café".encode("latin-1"))
+        self.assertIn("setup.md is not valid UTF-8", self.cli("show", "setup", code=1).stderr)
+
+    def test_undecodable_arguments_are_refused_before_the_write_starts(self):
+        self.cli("init")
+        before = self.snapshot()
+        with patch.object(devkit, "ROOT", self.kit), patch.object(sys, "argv", [str(CLI), "task", "add", "Bad \udcff"]), \
+                redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+            devkit.main()
+        self.assertIn("must be valid UTF-8", error.getvalue())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_one_decision_can_supersede_several(self):
+        self.cli("init")
+        for title in ("Use Postgres", "Use Redis", "Use SQLite"):
+            self.cli("decision", "new", title)
+        for old in ("1", "2", "2"):
+            self.cli("decision", "supersede", old, "3")
+        text = (self.kit / "decisions" / "0003-use-sqlite.md").read_text(encoding="utf-8")
+        self.assertIn("Status: accepted\nSupersedes: 0001-use-postgres.md, 0002-use-redis.md\n\n## Context", text)
+        self.assertEqual(text.count("Supersedes:"), 1)
 
     def test_zero_tail_omits_recent_log_and_negative_tail_is_rejected(self):
         self.cli("init")
