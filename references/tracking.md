@@ -32,9 +32,9 @@ Set `task_id` and the other example variables to the IDs on the last line of the
 
 ### Repair after a merge
 
-`TASKS.md` and daily session logs use Git's union merge. Newly created tasks and hypotheses receive independent IDs. Existing numeric IDs still work. Full `load` reconciles copies of the same task, such as when one branch completed it and the other kept it open.
+`TASKS.md` and daily session logs use Git's union merge. Tasks and hypotheses have random IDs, so records from different branches don't clash. Full `load` reconciles copies of the same task, such as when one branch completed it and the other kept it open.
 
-If two distinct records share a legacy ID, use the source branches to check which log entries, resolutions, and parent links belong to each record. Reconcile the IDs and their links together after reviewing that history. Commands that target the shared ID report the ambiguity. Previously logged renumbering is flagged when reading either task's history.
+A merge can still leave two different records with one ID, such as when both branches completed a task with different evidence. Commands that target that ID report the ambiguity. Review both records and their log entries, then edit `TASKS.md` to keep the correct one.
 
 ### Recover an interrupted write
 

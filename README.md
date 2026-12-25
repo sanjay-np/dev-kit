@@ -58,16 +58,16 @@ The CLI uses `DEV_KIT_DIR` when set. Otherwise it looks upward within the curren
 | `task list --read-only --all` | See open, completed, and dropped tasks without applying merge repairs |
 | `task show ID --read-only` | Read a task’s details and linked log entries without applying merge repairs |
 | `log "Finding" --kind finding --task ID` | Record a finding and link it to a task |
-| `search "test command" --limit 20` | Search across the kit and preview up to 20 matches |
+| `search "test command" --limit 20` | Find lines containing all the words, showing up to 20 matches |
 | `decision new "Decision title"` | Create a decision record to fill in |
-| `check` | Flag knowledge entries that reference missing files or npm scripts |
+| `check` | Flag knowledge entries that reference missing files, folders, npm scripts, or make targets |
 | `recap --since YYYY-MM-DD` | Generate a Markdown progress summary |
 
 Run `python3 ../dev-kit/devkit.py --help` for all commands or add `--help` after a command to see its options.
 
 ## Use as an agent skill
 
-Copy `SKILL.md`, `devkit.py`, and `references/` into the skill directory for your agent. The paths below are relative to the project root.
+Copy `SKILL.md`, `devkit.py`, `LICENSE`, and `references/` into the skill directory for your agent. The paths below are relative to the project root.
 
 | Agent | Project skill directory | Documentation |
 | --- | --- | --- |
@@ -79,7 +79,7 @@ For example, to install the skill for Codex using the checkout from Quick start,
 ```sh
 skill_dir=.agents/skills/dev-kit
 mkdir -p "$skill_dir"
-cp ../dev-kit/SKILL.md ../dev-kit/devkit.py "$skill_dir/"
+cp ../dev-kit/SKILL.md ../dev-kit/devkit.py ../dev-kit/LICENSE "$skill_dir/"
 cp -R ../dev-kit/references "$skill_dir/"
 ```
 
@@ -109,3 +109,7 @@ By default, the agent decides when to use the skill. To give it the latest hando
 ```
 
 The hook expects the skill in `.claude/skills/dev-kit/` and the kit in `docs/dev-kit/`, and prints nothing if the project has no kit. `load --brief` only reads the kit. Commit `.claude/settings.json` to share the hook with your team, or use `.claude/settings.local.json` to keep it to yourself. The command needs a POSIX shell.
+
+## License
+
+dev-kit is available under the [MIT License](LICENSE).

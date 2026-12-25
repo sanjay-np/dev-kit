@@ -15,6 +15,7 @@ Every command holds an exclusive lock, so parallel agents/sessions can't lose ea
 import argparse
 import contextlib
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -32,8 +33,8 @@ except ImportError:  # Windows: no locking, single-writer use only
     fcntl = None
 
 KB_REL = Path("docs/dev-kit")
-TASK_ID = r"T-(?:[0-9a-f]{16}|\d{3,})(?![\w-])"
-HYPOTHESIS_ID = r"H-(?:[0-9a-f]{16}|\d+)(?![\w-])"
+TASK_ID = r"T-[0-9a-f]{16}(?![\w-])"
+HYPOTHESIS_ID = r"H-[0-9a-f]{16}(?![\w-])"
 PENDING_CHANGE = Path(".devkit/pending.json")
 EVENT_MARKER = re.compile(r" <!-- devkit event (?P<id>[0-9a-f]{32}) (?P<request>[0-9a-f]{64}) -->$")
 
@@ -94,7 +95,7 @@ def find_git_root(cwd):
 def find_root(cwd, git_root) -> Path:
     env = os.environ.get("DEV_KIT_DIR")
     if env:
-        return Path(env).resolve()
+        return (cwd / env).resolve()
     for d in [cwd, *cwd.parents]:
         if (d / KB_REL / "TASKS.md").exists():
             return d / KB_REL
@@ -206,7 +207,7 @@ def write_if_missing(p: Path, text: str):
 def append_session(line: str):
     p = ROOT / "sessions" / f"{TODAY}.md"
     write_if_missing(p, f"# Session log {TODAY}\n\n")
-    with p.open("a", encoding="utf-8") as f:
+    with p.open("a", encoding="utf-8", newline="\n") as f:
         f.write(line.rstrip() + "\n")
 
 
@@ -470,17 +471,13 @@ def load_brief(tail, requested_task):
             focus = matches[0]
         else:
             print(f"Handoff task {handoff_task} is missing or ambiguous. Check TASKS.md.", file=sys.stderr)
-    cutoff = legacy_renumber_cutoff(selected_task, entries) if focus else -1
     if focus:
-        print_task_focus(focus, entries[cutoff + 1:], legacy_history=cutoff >= 0)
+        print_task_focus(focus, entries)
     if not requested_task:
         print_preview("Open tasks", [line for line in op if TASK_RE.match(line)],
                       "Run `task list --read-only` to see all open tasks.")
 
     opened = unresolved_hypotheses(hypotheses, resolved, selected_task if focus else None)
-    if cutoff >= 0:
-        trusted = set(entries[cutoff + 1:])
-        opened = [entry for entry in opened if entry in trusted]
     if focus and not requested_task:
         nearby = set(opened)
         opened.extend(entry for entry in unresolved_hypotheses(hypotheses, resolved) if entry not in nearby)
@@ -536,7 +533,7 @@ def cmd_load(a):
     warn_ambiguous_hypotheses(hypotheses)
     hyp = unresolved_hypotheses(hypotheses, resolved)
     if hyp:
-        print("=== Unresolved hypotheses (log --kind confirmed|refuted --resolves H-n)")
+        print("=== Unresolved hypotheses (log --kind confirmed|refuted --resolves ID)")
         print("\n".join(line for _, line in hyp), "\n")
     print("=== Knowledge (entries per topic; read the ones relevant to your task with `show <topic>`)")
     for p in sorted((ROOT / "knowledge").glob("*.md")):
@@ -553,7 +550,7 @@ def cmd_load(a):
             print(f"  {decision_summary(p)}")
     stale = stale_refs()
     if stale:
-        print(f"\n=== {len(stale)} knowledge line(s) point at missing paths or npm scripts: run `check`")
+        print(f"\n=== {len(stale)} knowledge line(s) point at missing paths, npm scripts or make targets: run `check`")
 
 
 # ---------------------------------------------------------------- session log
@@ -632,7 +629,6 @@ def cmd_log(a):
 # ---------------------------------------------------------------- tasks
 
 TASK_RE = re.compile(rf"^- \[([ ~x])\] (?:~~)?({TASK_ID})")
-LEGACY_RENUMBER_RE = re.compile(r"^- \d{2}:\d{2} tasks healed: duplicate id (T-\d+) renumbered to (T-\d+):")
 DONE_RE = re.compile(rf"^- \[x\] ({TASK_ID}) (.*?) · done (\d{{4}}-\d{{2}}-\d{{2}}) · evidence: (.*)$")
 DROP_RE = re.compile(rf"^- \[x\] ~~({TASK_ID}) (.*?)~~ · dropped (\d{{4}}-\d{{2}}-\d{{2}}) · reason: (.*)$")
 DONE_EVENT_RE = re.compile(rf"^- (\d{{2}}:\d{{2}}) task done ({TASK_ID}); evidence: (.*)$")
@@ -754,31 +750,21 @@ def find_task(tid, lines):
     return matches[0]
 
 
-def legacy_renumber_cutoff(tid, entries):
-    return max((i for i, (_, line) in enumerate(entries)
-                if (match := LEGACY_RENUMBER_RE.match(line)) and tid in match.groups()), default=-1)
-
-
 def task_show(tid, op, dn):
     print(find_task(tid, op + dn))
     kids = [line for line in op + dn if (key := task_key(line)) and key[3] == tid]
     if kids:
         print("\nFollow-up tasks:\n" + "\n".join(kids))
-    entries = list(session_entries())
-    if legacy_renumber_cutoff(tid, entries) >= 0:
-        print(f"{tid} was involved in a legacy ID collision. Verify the attribution of older history.", file=sys.stderr)
-    hist = task_history(tid, entries)
+    hist = task_history(tid, session_entries())
     print("\nLog:\n" + ("\n".join(f"  {h}" for h in hist) if hist else "  (no log entries)"))
 
 
-def print_task_focus(task, entries, *, legacy_history):
+def print_task_focus(task, entries):
     tid = tid_of(task)
     records = [task]
     completed = DONE_RE.match(task)
     verified = (completed.group(3), "", completed.group(4)) if completed else None
     blockers = []
-    if legacy_history:
-        records.append("Older log entries may refer to different tasks after a legacy ID collision. Review their sources.")
     for day, line in entries:
         done = DONE_EVENT_RE.match(line)
         if done and completed and done.group(2) == tid and done.group(3) == completed.group(4):
@@ -852,6 +838,9 @@ def cmd_task(a):
                 print(tid)
                 return
             sys.exit(f"task ID {tid} already exists with a different record")
+        same = [k[0] for k in map(task_key, op) if k and k[1].lower() == title.lower()]
+        if same:
+            print(f"Already open with this title: {', '.join(same)}. If {tid} is the same work, drop it.", file=sys.stderr)
         meta = f" · added {TODAY}" + (f" · from {a.parent}" if a.parent else "")
         op.append(f"- [ ] {tid} {title}{meta}")
         write_change(a, "TASKS.md", before, task_text(op, dn), f"- {now()} task added {tid}: {title}", tid)
@@ -896,6 +885,9 @@ def cmd_task(a):
 
 # ---------------------------------------------------------------- knowledge
 
+ENTRY_META_RE = re.compile(r" _\(\d{4}-\d{2}-\d{2}(?:; .*)?\)_$")
+
+
 def cmd_note(a):
     need_kb()
     a.text, a.source = one_line(a.text), one_line(a.source)
@@ -916,6 +908,11 @@ def cmd_note(a):
         save(p, "\n".join(lines) + "\n")
         append_session(f"- {now()} knowledge/{key}.md corrected: was \"{old[2:]}\"; now \"{a.text}\"")
         print(f"replaced in knowledge/{key}.md:\n  - was: {old[2:]}\n  + now: {entry[2:]}")
+        return
+    same = [l.strip()[2:] for l in lines if l.lstrip().startswith("- ")
+            and one_line(ENTRY_META_RE.sub("", l.strip()[2:])).lower() == a.text.lower()]
+    if same:
+        print(f"already in knowledge/{key}.md, nothing added: {same[0]}\nUse --replace to update its date or source.")
         return
     if a.section:
         heads = [i for i, l in enumerate(lines) if l.startswith("## ")]
@@ -983,11 +980,47 @@ def cmd_forget(a):
 # A path-like token: has a slash and a file-ish last segment (an extension or a dotfile), so prose
 # such as "light/dark" or "input/output" is not mistaken for a path.
 PATH_RE = re.compile(r"(?<![\w:/.-])((?:[\w.-]+/)+[\w.-]*\.[A-Za-z0-9]+)(?![\w/-])")
+# Folders and files without an extension are harder to tell from prose. They must start in a folder the project
+# has, and end in a slash, have three or more parts, or have a familiar name such as Dockerfile.
+BARE_PATH_RE = re.compile(r"(?<![\w:/.@-])((?:[\w.-]+/)+[\w-]*)(?![\w/*{<$-]|\.\w)")
+FAMILIAR_FILE_RE = re.compile(r"[A-Z]\w*file|LICENSE|CODEOWNERS")
+RELATIVE_PREFIX_RE = re.compile(r"^(?:\.\.?/)+")
 NPM_RE = re.compile(r"\bnpm run ([\w:.-]+)")
+MAKE_RE = re.compile(r"(?:`|&& |\b[Rr]un(?:s|ning)? )make (\w(?:[\w./-]*\w)?)(?![\w=/-])")
+NOT_TARGETS = set("a after again and as at before first for from if in it on once or so the then to twice when "
+                  "which while with without".split())  # "run make before ..."
+
+
+def bare_paths(text, folders):
+    for path in BARE_PATH_RE.findall(text):
+        parts = RELATIVE_PREFIX_RE.sub("", path).split("/")
+        if (not parts[-1] or len(parts) > 2 or FAMILIAR_FILE_RE.fullmatch(parts[-1])) and parts[0] in folders:
+            yield path
+
+
+def path_exists(path, note):
+    target = PROJECT / RELATIVE_PREFIX_RE.sub("", path)
+    return (target.exists() or (note.parent / path).exists()               # Markdown links start at the note
+            or (PROJECT / "node_modules" / path).exists()                  # package paths like expo/x.js
+            or any(target.parent.glob(f"{target.name}.*")))                # src/lib/db for src/lib/db.ts
+
+
+def make_targets():
+    """Target names and patterns in the Makefile, or None if there is none or reading it can't list them all."""
+    makefile = next((p for p in (PROJECT / n for n in ("GNUmakefile", "makefile", "Makefile")) if p.is_file()), None)
+    if not makefile:
+        return None
+    text = makefile.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+    rules = re.findall(r"^([^\s#:=][^#:=\n]*?)\s*::?(?!=)", text, re.M)
+    if re.search(r"^(?:[-s]?include\b|\$\()", text, re.M) or any("$" in rule for rule in rules):
+        return None
+    return {name.replace("%", "*") for rule in rules for name in rule.split()}
 
 
 def stale_refs():
-    """-> [(file, line_no, reason, line)] for kit lines that point at paths or npm scripts that are gone."""
+    """-> [(file, line_no, reason, line)] for kit lines that point at paths, npm scripts or make targets that are gone."""
+    targets = make_targets()
+    folders = {p.name for p in PROJECT.iterdir() if p.is_dir()}  # by name: macOS would match "API/..." to api/
     scripts = None
     pkg = PROJECT / "package.json"
     if pkg.exists():
@@ -998,15 +1031,19 @@ def stale_refs():
     out = []
     for p in sorted((ROOT / "knowledge").glob("*.md")):  # not STATUS/logs: they rightly name removed files
         for n, l in enumerate(read(p).splitlines(), 1):
-            missing = [m for m in PATH_RE.findall(re.sub(r"\S+://\S+", "", l))
-                       if "*" not in m and not (PROJECT / re.sub(r"^(?:\.\.?/)+", "", m)).exists()
-                       and not (PROJECT / "node_modules" / m).exists()]  # package paths like expo/x.js
+            text = re.sub(r"\S+://\S+", "", l)
+            missing = [m for m in [*PATH_RE.findall(text), *bare_paths(text, folders)] if not path_exists(m, p)]
             if missing:
                 out.append((p, n, "missing path " + ", ".join(sorted(set(missing))), l))
             if scripts is not None:
                 gone = [s for s in NPM_RE.findall(l) if s not in scripts]
                 if gone:
                     out.append((p, n, "no npm script " + ", ".join(gone), l))
+            if targets is not None and not re.search(r"\bcd ", l):  # another folder has its own Makefile
+                gone = [t for t in MAKE_RE.findall(l) if t not in NOT_TARGETS and not (PROJECT / t).exists()
+                        and not any(fnmatch.fnmatchcase(t, known) for known in targets)]
+                if gone:
+                    out.append((p, n, "no make target " + ", ".join(gone), l))
     return out
 
 
@@ -1014,7 +1051,7 @@ def cmd_check(a):
     need_kb()
     refs = stale_refs()
     for p, n, why, l in refs:
-        print(f"{p.relative_to(ROOT)}:{n}: {why}\n    {l.strip()[:160]}")
+        print(f"{p.relative_to(ROOT).as_posix()}:{n}: {why}\n    {l.strip()[:160]}")
     if not refs:
         print("no stale references found")
         return
@@ -1032,19 +1069,18 @@ def cmd_show(a):
 
 def cmd_search(a):
     need_kb()
-    rx = re.compile(re.escape(a.term), re.I)
-    hits = 0
+    phrase = one_line(a.term).lower()
+    exact, loose = [], []
     for p in sorted(ROOT.rglob("*.md")):
         for n, line in enumerate(read(p).splitlines(), 1):
-            line = EVENT_MARKER.sub("", line)
-            if rx.search(line):
-                if hits == a.limit:
-                    print("(more matches exist) Narrow the search or increase --limit.")
-                    return
-                print(f"{p.relative_to(ROOT)}:{n}: {line.strip()}")
-                hits += 1
-    if not hits:
-        print("(no matches)")
+            line = EVENT_MARKER.sub("", line).strip()
+            text = one_line(line).lower()
+            if all(word in text for word in phrase.split()):
+                (exact if phrase in text else loose).append(f"{p.relative_to(ROOT).as_posix()}:{n}: {line}")
+    hits = exact + loose  # whole phrase first, so --limit cuts the loosest matches
+    print("\n".join(hits[:a.limit]) or "(no matches)")
+    if a.limit and len(hits) > a.limit:
+        print("(more matches exist) Narrow the search or increase --limit.")
 
 
 # ---------------------------------------------------------------- decisions
@@ -1159,6 +1195,11 @@ def git_state():
 
 # ---------------------------------------------------------------- handoff
 
+def nest_headings(text):
+    """STATUS.md is split on `## `, so a `## ` heading inside handoff text moves one level down."""
+    return re.sub(r"^## ", "### ", text, flags=re.M)
+
+
 def cmd_handoff(a):
     need_kb()
     guard(a.changed, a.in_progress, a.blockers, a.next)
@@ -1178,15 +1219,17 @@ def cmd_handoff(a):
     g = git_state()
     gline = f"Git: branch {g[0]} @ {g[1]}, {g[2]} uncommitted file(s)\n\n" if g else ""
     task_meta = f"Task: {a.task}\n\n" if a.task else ""
+    changed, progress, blockers, next_step = map(
+        nest_headings, (a.changed, a.in_progress or "nothing", a.blockers or "none", a.next))
     timestamp = now()
     contents = (f"# Status (ephemeral — rewritten at each handoff)\n\nLast handoff: {TODAY} {timestamp}\n\n"
-                f"{gline}{task_meta}## Changed this session\n\n{a.changed}\n\n"
-                f"## In progress\n\n{a.in_progress or 'nothing'}\n\n"
-                f"## Blockers\n\n{a.blockers or 'none'}\n\n## Next step\n\n{a.next}\n\n"
+                f"{gline}{task_meta}## Changed this session\n\n{changed}\n\n"
+                f"## In progress\n\n{progress}\n\n"
+                f"## Blockers\n\n{blockers}\n\n## Next step\n\n{next_step}\n\n"
                 f"## Open tasks at handoff ({len(ot)})\n\n" + ("\n".join(ot) or "none") + "\n")
     link = f" ({a.task})" if a.task else ""
-    event = (f"\n### Handoff {timestamp}{link}\n- changed: {a.changed}\n- in progress: "
-             f"{a.in_progress or 'nothing'}\n- blockers: {a.blockers or 'none'}\n- next{link}: {a.next}")
+    event = (f"\n### Handoff {timestamp}{link}\n- changed: {changed}\n- in progress: {progress}\n"
+             f"- blockers: {blockers}\n- next{link}: {next_step}")
     status = ROOT / "STATUS.md"
     before = read(status) if status.exists() else None
     write_change(a, "STATUS.md", before, contents, event, reply, event_id=event_id)
@@ -1233,7 +1276,7 @@ def main():
     x.add_argument("match", help="text that occurs in exactly one entry of the topic")
     x.add_argument("--reason", required=True, help="why it no longer holds")
     x.set_defaults(f=cmd_forget)
-    s.add_parser("check", help="flag knowledge lines that point at missing paths or npm scripts"
+    s.add_parser("check", help="flag knowledge lines that point at missing paths, npm scripts or make targets"
                  ).set_defaults(f=cmd_check)
     x = s.add_parser("recap", help="markdown summary since a date: done tasks + evidence, decisions, learnings")
     x.add_argument("--since", help="YYYY-MM-DD, inclusive (default: today)")
@@ -1242,7 +1285,7 @@ def main():
     x = s.add_parser("show", help="print one knowledge topic")
     x.add_argument("topic")
     x.set_defaults(f=cmd_show)
-    x = s.add_parser("search", help="case-insensitive search across the whole kit")
+    x = s.add_parser("search", help="find lines containing all the words, whole phrase first")
     x.add_argument("term")
     x.add_argument("--limit", type=int, metavar="N", help="print at most N matches")
     x.set_defaults(f=cmd_search)

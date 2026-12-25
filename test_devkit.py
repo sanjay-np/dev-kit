@@ -14,6 +14,8 @@ import devkit
 
 
 CLI = Path(__file__).with_name("devkit.py").resolve()
+TASK = "T-" + "a" * 16
+HYPOTHESES = ("H-" + "1" * 16, "H-" + "2" * 16)
 
 
 class DevKitCLI(unittest.TestCase):
@@ -27,7 +29,7 @@ class DevKitCLI(unittest.TestCase):
 
     def cli(self, *args, code=0, cwd=None):
         result = subprocess.run([sys.executable, str(CLI), *args], cwd=cwd or self.project,
-                                env=self.env, capture_output=True, text=True)
+                                env=self.env, capture_output=True, encoding="utf-8")
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
@@ -52,7 +54,7 @@ class DevKitCLI(unittest.TestCase):
         self.env["DEV_KIT_DIR"] = "project-notes/dev-kit"
         target = self.project / self.env["DEV_KIT_DIR"]
         for args in [("load", "--brief"), ("task", "list", "--read-only"),
-                     ("task", "show", "T-001", "--read-only")]:
+                     ("task", "show", TASK, "--read-only")]:
             with self.subTest(args=args):
                 result = self.cli(*args, code=1)
                 self.assertIn(f"No dev-kit at {target}", result.stderr)
@@ -84,18 +86,18 @@ class DevKitCLI(unittest.TestCase):
 
     def test_brief_caps_each_list_and_marks_truncated_excerpts(self):
         self.cli("init")
-        tasks = [f"- [ ] T-{n:03d} task-{n:02d}" for n in range(1, 13)]
+        tasks = [f"- [ ] T-{n:016x} task-{n:02d}" for n in range(1, 13)]
         tasks[0] += " " + "x" * 300 + "end-of-long-line"
-        (self.kit / "TASKS.md").write_text("# Tasks\n\n## Open\n\n" + "\n".join(tasks) + "\n\n## Done\n")
+        (self.kit / "TASKS.md").write_text("# Tasks\n\n## Open\n\n" + "\n".join(tasks) + "\n\n## Done\n", encoding="utf-8")
         (self.kit / "sessions" / "2026-01-01.md").write_text(
-            "\n".join(f"log-{n:02d}" for n in range(1, 13)) + "\n")
+            "\n".join(f"log-{n:02d}" for n in range(1, 13)) + "\n", encoding="utf-8")
         for n in range(1, 13):
-            (self.kit / "knowledge" / f"a-topic-{n:02d}.md").write_text("# Topic\n")
-            (self.kit / "decisions" / f"{n:04d}-decision.md").write_text("# Decision\n\nStatus: accepted\n")
+            (self.kit / "knowledge" / f"a-topic-{n:02d}.md").write_text("# Topic\n", encoding="utf-8")
+            (self.kit / "decisions" / f"{n:04d}-decision.md").write_text("# Decision\n\nStatus: accepted\n", encoding="utf-8")
 
         output = self.cli("load", "--brief", "--tail", "50").stdout
         self.assertEqual(output.count("(preview truncated)"), 4)
-        self.assertIn("- [ ] T-010 task-10", output)
+        self.assertIn(f"- [ ] T-{10:016x} task-10", output)
         self.assertNotIn("task-11", output)
         self.assertIn("…", output)
         self.assertNotIn("end-of-long-line", output)
@@ -108,12 +110,12 @@ class DevKitCLI(unittest.TestCase):
         self.assertIn("task list --read-only", output)
         self.assertIn("sessions/2026-01-01.md", output)
 
-    def test_legacy_collision_stays_visible_and_cannot_misattribute_writes(self):
+    def test_shared_task_id_stays_visible_and_cannot_misattribute_writes(self):
         self.cli("init")
-        task = "T-001"
+        task = TASK
         path = self.kit / "TASKS.md"
-        path.write_text("# Tasks\n\n## Open\n\n- [ ] T-001 Original task · added 2026-01-01\n"
-                        "- [ ] T-001 Merged task · added 2026-01-01\n\n## Done\n")
+        path.write_text(f"# Tasks\n\n## Open\n\n- [ ] {task} Original task · added 2026-01-01\n"
+                        f"- [ ] {task} Merged task · added 2026-01-01\n\n## Done\n", encoding="utf-8")
         before = self.snapshot()
 
         brief = self.cli("load", "--brief")
@@ -130,20 +132,19 @@ class DevKitCLI(unittest.TestCase):
         self.assertIn("is ambiguous", self.cli("log", "Some evidence", "--task", task, code=1).stderr)
         full = self.cli("load")
         self.assertIn("Ambiguous task IDs", full.stderr)
-        self.assertNotIn("T-002", full.stdout)
         self.assertEqual(self.snapshot(), before)
 
     def test_bare_task_reads_still_apply_merge_repairs(self):
         self.cli("init")
         task = self.add_task("Original task")
         path = self.kit / "TASKS.md"
-        original = next(line for line in path.read_text().splitlines() if task in line)
+        original = next(line for line in path.read_text(encoding="utf-8").splitlines() if task in line)
         started = original.replace("[ ]", "[~]", 1) + " · started 2026-01-01"
-        path.write_text(path.read_text().replace("## Done", f"{started}\n\n## Done"))
+        path.write_text(path.read_text(encoding="utf-8").replace("## Done", f"{started}\n\n## Done"), encoding="utf-8")
         result = self.cli("task", "show", task)
         self.assertIn("healed TASKS.md", result.stdout)
         self.assertIn(f"[~] {task} Original task", result.stdout)
-        self.assertNotIn(f"[ ] {task}", path.read_text())
+        self.assertNotIn(f"[ ] {task}", path.read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("git"), "Git is required for branch mismatch checks")
     def test_branch_mismatch_is_reported_in_both_load_modes(self):
@@ -173,8 +174,8 @@ class DevKitCLI(unittest.TestCase):
         self.cli("load", "--brief", cwd=child, code=1)
         self.cli("init", cwd=child)
         task = self.add_task("Child work", cwd=child)
-        self.assertIn(task, (child_kit / "TASKS.md").read_text())
-        self.assertNotIn(task, (self.kit / "TASKS.md").read_text())
+        self.assertIn(task, (child_kit / "TASKS.md").read_text(encoding="utf-8"))
+        self.assertNotIn(task, (self.kit / "TASKS.md").read_text(encoding="utf-8"))
         self.env["DEV_KIT_DIR"] = str(self.kit)
         self.assertEqual(Path(self.cli("where", cwd=child).stdout.strip()), self.kit)
 
@@ -196,12 +197,12 @@ class DevKitCLI(unittest.TestCase):
             self.assertNotEqual(first_hyp, second_hyp)
             self.cli("log", "Import hypothesis disproved", "--kind", "refuted", "--resolves", second_hyp, cwd=secondary)
             other_kit = secondary / "docs" / "dev-kit"
-            merged = (other_kit / "TASKS.md").read_text().split("## Open\n\n", 1)[1].split("## Done", 1)[0]
+            merged = (other_kit / "TASKS.md").read_text(encoding="utf-8").split("## Open\n\n", 1)[1].split("## Done", 1)[0]
             tasks = self.kit / "TASKS.md"
-            tasks.write_text(tasks.read_text().replace("## Done", merged + "## Done"))
+            tasks.write_text(tasks.read_text(encoding="utf-8").replace("## Done", merged + "## Done"), encoding="utf-8")
             for log in (other_kit / "sessions").glob("*.md"):
                 target = self.kit / "sessions" / log.name
-                target.write_text((target.read_text() if target.exists() else "") + log.read_text())
+                target.write_text((target.read_text(encoding="utf-8") if target.exists() else "") + log.read_text(encoding="utf-8"), encoding="utf-8")
 
         info = self.cli("task", "show", second, "--read-only").stdout
         self.assertIn(follow_up, info)
@@ -211,18 +212,19 @@ class DevKitCLI(unittest.TestCase):
         self.assertIn(first_hyp, opened)
         self.assertNotIn(second_hyp, opened)
 
-    def test_ambiguous_legacy_hypotheses_require_review(self):
+    def test_ambiguous_hypotheses_require_review(self):
+        shared, other = HYPOTHESES
         self.cli("init")
         (self.kit / "sessions" / "2026-01-01.md").write_text(
-            "# Session log\n\n- 10:00 [HYPOTHESIS H-1] Exports are off\n"
-            "- 10:01 [HYPOTHESIS H-1] Imports are off\n- 10:02 [REFUTED H-1] Exports ran\n"
-            "- 10:03 [HYPOTHESIS H-2] Queue is saturated\n")
+            f"# Session log\n\n- 10:00 [HYPOTHESIS {shared}] Exports are off\n"
+            f"- 10:01 [HYPOTHESIS {shared}] Imports are off\n- 10:02 [REFUTED {shared}] Exports ran\n"
+            f"- 10:03 [HYPOTHESIS {other}] Queue is saturated\n", encoding="utf-8")
         brief = self.cli("load", "--brief", "--tail", "0")
-        self.assertIn("Ambiguous hypothesis IDs in sessions/ (1): H-1", brief.stderr)
+        self.assertIn(f"Ambiguous hypothesis IDs in sessions/ (1): {shared}", brief.stderr)
         self.assertIn("Queue is saturated", brief.stdout)
-        ambiguous = self.cli("log", "Queue checked", "--kind", "confirmed", "--resolves", "H-1", code=1)
-        self.assertIn("hypothesis H-1 is ambiguous", ambiguous.stderr)
-        self.cli("log", "Queue checked", "--kind", "confirmed", "--resolves", "H-2")
+        ambiguous = self.cli("log", "Queue checked", "--kind", "confirmed", "--resolves", shared, code=1)
+        self.assertIn(f"hypothesis {shared} is ambiguous", ambiguous.stderr)
+        self.cli("log", "Queue checked", "--kind", "confirmed", "--resolves", other)
         self.assertNotIn("Queue is saturated", self.cli("load", "--brief", "--tail", "0").stdout)
 
     def test_focused_handoff_shows_old_open_hypotheses_blockers_and_evidence(self):
@@ -230,10 +232,10 @@ class DevKitCLI(unittest.TestCase):
         task = self.add_task("Review uploads")
         other = self.add_task("Review exports")
         (self.kit / "sessions" / "2026-01-01.md").write_text(
-            f"# Session log\n\n- 10:00 [HYPOTHESIS H-1] ({task}) Queue is saturated\n"
+            f"# Session log\n\n- 10:00 [HYPOTHESIS {HYPOTHESES[0]}] ({task}) Queue is saturated\n"
             f"- 10:01 [BLOCKER] ({task}) Waiting for staging logs\n"
             f"- 10:02 [FINDING] ({task}) Upload test passed in staging\n"
-            f"- 10:03 [HYPOTHESIS H-2] ({other}) Unrelated hypothesis\n")
+            f"- 10:03 [HYPOTHESIS {HYPOTHESES[1]}] ({other}) Unrelated hypothesis\n", encoding="utf-8")
         self.cli("handoff", "--task", task, "--changed", "Checked upload route", "--next", "Inspect the staging queue")
         before = self.snapshot()
         auto = self.cli("load", "--brief", "--tail", "0").stdout
@@ -283,7 +285,7 @@ class DevKitCLI(unittest.TestCase):
                 self.assertIn("12 checks passed", self.cli(*args).stdout)
                 self.assertIn("12 checks passed", self.cli(*args).stdout)
                 self.assertFalse(pending.exists())
-                events = "".join(p.read_text() for p in (self.kit / "sessions").glob("*.md"))
+                events = "".join(p.read_text(encoding="utf-8") for p in (self.kit / "sessions").glob("*.md"))
                 self.assertEqual(events.count(f"task done {tid};"), 1)
 
     def test_pending_change_will_not_overwrite_an_external_edit(self):
@@ -292,7 +294,7 @@ class DevKitCLI(unittest.TestCase):
         self.interrupt_write(("task", "done", tid, "--evidence", "Checked uploads"), "finish_change",
                              OSError("interrupted before task write"))
         task_file = self.kit / "TASKS.md"
-        task_file.write_text(task_file.read_text() + "\nAn external edit\n")
+        task_file.write_text(task_file.read_text(encoding="utf-8") + "\nAn external edit\n", encoding="utf-8")
         before = self.snapshot()
         error = self.cli("load", code=1)
         self.assertIn("file changed after the write started", error.stderr)
@@ -326,40 +328,25 @@ class DevKitCLI(unittest.TestCase):
         self.assertIn("Next step: Watch staging", self.cli("load", "--brief").stdout)
         self.assertEqual(self.snapshot(), before)
         self.assertIn("already used", self.cli(*args, "--next", "Changed next step", code=1).stderr)
-        events = "".join(p.read_text() for p in (self.kit / "sessions").glob("*.md"))
+        events = "".join(p.read_text(encoding="utf-8") for p in (self.kit / "sessions").glob("*.md"))
         self.assertEqual(events.count("Tested uploads"), 1)
 
-    def test_focused_view_separates_new_evidence_from_legacy_renumbering(self):
-        self.cli("init")
-        (self.kit / "TASKS.md").write_text("# Tasks\n\n## Open\n\n- [ ] T-001 Review exports · added 2026-01-01\n"
-                                          "- [ ] T-002 Review imports · added 2026-01-01\n\n## Done\n")
-        (self.kit / "sessions" / "2026-01-01.md").write_text(
-            "- 10:00 [HYPOTHESIS H-1] (T-001) Ambiguous old hypothesis\n"
-            "- 10:01 [FINDING] (T-001) Ambiguous old evidence\n"
-            "- 10:02 tasks healed: duplicate id T-001 renumbered to T-002: Review imports\n"
-            "- 10:03 [FINDING] (T-001) Fresh export evidence\n")
-        output = self.cli("load", "--brief", "--task", "T-001", "--tail", "0").stdout
-        self.assertIn("legacy ID collision", output)
-        self.assertIn("Last verified result: 2026-01-01 Fresh export evidence", output)
-        self.assertNotIn("Ambiguous old evidence", output)
-        self.assertNotIn("Ambiguous old hypothesis", output)
-
-    def test_recap_and_retries_support_new_and_legacy_task_formats(self):
+    def test_recap_and_retries_support_tasks_with_and_without_dates(self):
         self.cli("init")
         path = self.kit / "TASKS.md"
-        path.write_text("# Tasks\n\n## Open\n\n- [ ] T-001 An older hand-written task\n\n## Done\n")
+        path.write_text(f"# Tasks\n\n## Open\n\n- [ ] {TASK} A hand-written task\n\n## Done\n", encoding="utf-8")
         modern = self.add_task("Spare import step")
         self.cli("task", "move", modern, "--top")
         self.cli("task", "move", modern, "--top")
         self.assertIn(modern, self.cli("task", "list", "--read-only").stdout.splitlines()[0])
         for _ in range(2):
-            self.cli("task", "done", "T-001", "--evidence", "Verified the older task")
+            self.cli("task", "done", TASK, "--evidence", "Verified the task")
             self.cli("task", "drop", modern, "--evidence", "Covered elsewhere")
         recap = self.cli("recap", "--since", "2026-01-01").stdout
-        self.assertIn("**An older hand-written task** (T-001,", recap)
+        self.assertIn(f"**A hand-written task** ({TASK},", recap)
         self.assertIn(f"Spare import step ({modern},", recap)
         self.assertNotIn("Spare import step · added", recap)
-        events = "".join(p.read_text() for p in (self.kit / "sessions").glob("*.md"))
+        events = "".join(p.read_text(encoding="utf-8") for p in (self.kit / "sessions").glob("*.md"))
         self.assertEqual(events.count(f"task moved {modern} to top"), 1)
         self.assertEqual(events.count(f"task dropped {modern};"), 1)
 
@@ -398,7 +385,7 @@ class DevKitCLI(unittest.TestCase):
         for name in (".github/workflows/deploy.yml", "src/app.py"):
             path = self.project / name
             path.parent.mkdir(parents=True)
-            path.write_text("")
+            path.write_text("", encoding="utf-8")
         self.cli("note", "production", "Deploys run from release branches", "--source", ".github/workflows/deploy.yml")
         self.cli("note", "architecture", "The entry point is ./src/app.py")
         self.assertIn("no stale references found", self.cli("check").stdout)
@@ -437,9 +424,9 @@ class DevKitCLI(unittest.TestCase):
 
         self.cli("decision", "supersede", "0001-use-postgres.md", "2")
         decisions = self.kit / "decisions"
-        self.assertIn("Status: superseded by 0002-use-sqlite.md", (decisions / "0001-use-postgres.md").read_text())
-        self.assertIn("Status: accepted", (decisions / "0001-use-redis.md").read_text())
-        self.assertIn("Supersedes: 0001-use-postgres.md", (decisions / "0002-use-sqlite.md").read_text())
+        self.assertIn("Status: superseded by 0002-use-sqlite.md", (decisions / "0001-use-postgres.md").read_text(encoding="utf-8"))
+        self.assertIn("Status: accepted", (decisions / "0001-use-redis.md").read_text(encoding="utf-8"))
+        self.assertIn("Supersedes: 0001-use-postgres.md", (decisions / "0002-use-sqlite.md").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("git"), "Git is required for merge checks")
     def test_conflicted_status_shows_each_handoff_from_the_session_log(self):
@@ -533,10 +520,91 @@ class DevKitCLI(unittest.TestCase):
                 self.assertIn("Log entry for tail test", self.cli("load", *options, "--tail", "1").stdout)
                 self.assertIn("--tail must be", self.cli("load", *options, "--tail", "-1", code=2).stderr)
 
+    def test_search_matches_all_words_and_lists_the_whole_phrase_first(self):
+        self.cli("init")
+        (self.kit / "knowledge" / "example.md").write_text("Test it, then make a build\nRun Make  test\nmake only\n",
+                                                           encoding="utf-8")
+        lines = self.cli("search", "make test").stdout.splitlines()
+        self.assertEqual(lines, ["knowledge/example.md:2: Run Make  test",
+                                 "knowledge/example.md:1: Test it, then make a build"])
+        self.assertEqual(len(self.cli("search", "test make").stdout.splitlines()), 2)
+        limited = self.cli("search", "make test", "--limit", "1").stdout
+        self.assertIn("example.md:2:", limited)
+        self.assertNotIn("example.md:1:", limited)
+
+    def test_duplicate_tasks_warn_and_duplicate_notes_are_not_added(self):
+        self.cli("init")
+        first = self.add_task("Review uploads")
+        repeated = self.cli("task", "add", "review  uploads")
+        self.assertIn(f"Already open with this title: {first}", repeated.stderr)
+        second = repeated.stdout.splitlines()[-1]
+        self.assertRegex(second, r"^T-[0-9a-f]{16}$")
+        for task in (first, second):
+            self.cli("task", "done", task, "--evidence", "Reviewed")
+        self.assertEqual(self.cli("task", "add", "Review uploads").stderr, "")
+
+        self.cli("note", "setup", "Run make test", "--section", "Test", "--source", "Makefile")
+        before = self.snapshot()
+        self.assertIn("nothing added: Run make test _(", self.cli("note", "setup", "run make  test").stdout)
+        self.assertEqual(self.snapshot(), before)
+        self.cli("note", "setup", "Run make test", "--replace", "run make test", "--source", "CI")
+        self.cli("note", "setup", "Run make test twice")
+        text = (self.kit / "knowledge" / "setup.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"- Run make test _\(\d{4}-\d{2}-\d{2}; CI\)_")
+        self.assertEqual(text.count("- Run make test"), 2)
+
+    def test_headings_in_handoff_text_do_not_cut_it_off(self):
+        self.cli("init")
+        args = ("handoff", "--request-id", "headings", "--changed", "Did X\n\n## Blockers\n\nSolved",
+                "--next", "Plan\n\n## Changed this session\n\nStep two")
+        self.cli(*args)
+        brief = self.cli("load", "--brief", "--tail", "0").stdout
+        self.assertIn("Next step: Plan ### Changed this session Step two", brief)
+        self.assertIn("Blockers: none", brief)
+        self.assertIn("Changed this session: Did X ### Blockers Solved", brief)
+        self.assertIn("already recorded", self.cli(*args).stdout)
+
+    def test_check_follows_links_relative_to_the_note(self):
+        self.cli("init")
+        self.cli("decision", "new", "Use SSO")
+        self.cli("note", "security", "Logins follow the [SSO decision](../decisions/0001-use-sso.md)")
+        self.assertIn("no stale references found", self.cli("check").stdout)
+        self.cli("note", "security", "Tokens follow the [token decision](../decisions/0002-gone.md)")
+        output = self.cli("check").stdout
+        self.assertIn("missing path ../decisions/0002-gone.md", output)
+        self.assertIn("1 possibly stale line(s)", output)
+
+    def test_check_covers_folders_bare_files_and_make_targets(self):
+        self.cli("init")
+        (self.project / "src" / "lib").mkdir(parents=True)
+        for name in ("src/lib/db.ts", "src/Dockerfile"):
+            (self.project / name).write_text("", encoding="utf-8")
+        makefile = self.project / "Makefile"
+        makefile.write_text("OUT := build\n.PHONY: test lint\ntest lint: deps\n\techo a: b\ndeps:\n%.o: %.c\n",
+                            encoding="utf-8")
+        note = self.kit / "knowledge" / "setup.md"
+        fine = ["Run make test, then `make lint`.", "Run make before pushing", "Running make main.o works",
+                "We make sure it builds", "`make VAR=1 anything`", "`cd infra && make deploy`", "Built from src/Dockerfile.",
+                "Queries live in src/lib/db", "See src/lib/ and ./src/lib/", "Branches start with feature/ or feature/a/b",
+                "Supports light/dark and src/test splits", "Covers SRC/API/config", "Globs like src/gone/* are fine", "See https://x.dev/src/gone/"]
+        note.write_text("\n".join(f"- {line}" for line in fine) + "\n", encoding="utf-8")
+        self.assertIn("no stale references found", self.cli("check").stdout)
+
+        stale = {"Built from src/gone/Dockerfile.": "missing path src/gone/Dockerfile", "See src/gone/": "missing path src/gone/",
+                 "Uses src/Procfile": "missing path src/Procfile", "Run make deploy.": "no make target deploy",
+                 "`npm ci && make bundle`": "no make target bundle"}
+        for line, reason in stale.items():
+            with self.subTest(line=line):
+                note.write_text(f"- {line}\n", encoding="utf-8")
+                self.assertIn(f"knowledge/setup.md:1: {reason}\n", self.cli("check").stdout)
+        note.write_text("- Run make deploy\n", encoding="utf-8")
+        makefile.write_text("include common.mk\ntest:\n", encoding="utf-8")
+        self.assertIn("no stale references found", self.cli("check").stdout)
+
     def test_search_limit_reports_only_actual_omissions(self):
         self.cli("init")
-        (self.kit / "knowledge" / "example.md").write_text("match first\nunrelated\nMATCH second\n")
-        (self.kit / "sessions" / "2026-01-01.md").write_text("match third\n")
+        (self.kit / "knowledge" / "example.md").write_text("match first\nunrelated\nMATCH second\n", encoding="utf-8")
+        (self.kit / "sessions" / "2026-01-01.md").write_text("match third\n", encoding="utf-8")
         limited = self.cli("search", "match", "--limit", "2").stdout
         self.assertIn("knowledge/example.md:1: match first", limited)
         self.assertIn("knowledge/example.md:3: MATCH second", limited)

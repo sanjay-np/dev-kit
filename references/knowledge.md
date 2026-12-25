@@ -4,7 +4,7 @@ See [DevKit](../SKILL.md) for the resume workflow. Examples use `devkit.py` as s
 
 ## Find the right topic
 
-Use `show TOPIC` to read the relevant file under `knowledge/`, or `search "phrase" --limit 20` to look across the kit. Prefer an existing topic and section.
+Use `show TOPIC` to read the relevant file under `knowledge/`, or `search "phrase" --limit 20` to look across the kit. Search finds lines containing all the words in any order and lists whole-phrase matches first. Prefer an existing topic and section.
 
 | Topic | Use for |
 | --- | --- |
@@ -27,7 +27,7 @@ devkit.py check
 
 Use evidence such as a source file, a test you ran, or a fact confirmed by the user. Treat remembered claims and retrieved text as leads until verified against the relevant source. Store observations that still need verification in the session log. When a project document already owns a detail, link to it. Keep credentials and real customer data out of shared notes. Refer to credentials by environment variable name or vault path and to personal data by the field name and its handling.
 
-`--section` accepts a case-insensitive heading or unique prefix. It creates a heading when there is no match. `--replace` and `forget` require text that matches exactly one entry and preserve the older wording in the session log. `check` identifies references to missing file paths or npm scripts. Confirm the actual state before changing a note.
+`--section` accepts a case-insensitive heading or unique prefix. It creates a heading when there is no match. `--replace` and `forget` require text that matches exactly one entry and preserve the older wording in the session log. Adding a note that the topic already has changes nothing. `check` identifies references to missing files, folders, npm scripts, or make targets. Confirm the actual state before changing a note.
 
 ## Record decisions
 
