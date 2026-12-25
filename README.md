@@ -48,6 +48,14 @@ In the next session, run `python3 ../dev-kit/devkit.py load --brief` from the pr
 
 Commit these files with the project so the notes travel with the code. Refer to credentials by environment variable name or vault path when writing notes.
 
+`init` warns you if Git ignores the kit. If your `.gitignore` excludes `docs`, add these lines after that rule to keep the kit and leave everything else in `docs/` ignored.
+
+```gitignore
+!/docs/
+/docs/*
+!/docs/dev-kit/
+```
+
 The CLI uses `DEV_KIT_DIR` when set. Otherwise it looks upward within the current Git repository for an existing kit, then uses `docs/dev-kit/` at that repository's root. Outside Git, it looks upward for an existing kit and falls back to `docs/dev-kit/` in the current directory.
 
 ## Command reference

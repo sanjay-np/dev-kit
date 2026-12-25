@@ -301,6 +301,14 @@ def bullets(text: str) -> int:
 
 # ---------------------------------------------------------------- init / load
 
+def warn_ignored_kit():
+    tasks = str(ROOT / "TASKS.md")
+    if git("check-ignore", tasks):  # ask without -v first: with it, Git also reports a matching ! exception
+        rule = (git("check-ignore", "-v", tasks) or "").split("\t")[0]
+        print(f"Git ignores this kit ({rule}), so its notes exist only on this machine. "
+              "To commit them, add an exception for the kit to .gitignore.", file=sys.stderr)
+
+
 def cmd_init(a):
     write_if_missing(ROOT / "STATUS.md", "# Status (ephemeral — rewritten at each handoff)\n\n"
                                          "_No handoff recorded yet._\n")
@@ -314,6 +322,7 @@ def cmd_init(a):
     (ROOT / "sessions").mkdir(parents=True, exist_ok=True)
     (ROOT / "decisions").mkdir(parents=True, exist_ok=True)
     print(f"dev-kit ready at {ROOT}")
+    warn_ignored_kit()
 
 
 def warn_branch_mismatch(status):

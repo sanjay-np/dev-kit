@@ -62,6 +62,21 @@ class DevKitCLI(unittest.TestCase):
         self.cli("init")
         self.assertTrue((target / "TASKS.md").is_file())
 
+    @unittest.skipUnless(shutil.which("git"), "Git is required for ignore checks")
+    def test_init_warns_when_git_ignores_the_kit(self):
+        self.assertEqual(self.cli("init").stderr, "")
+        self.git("init", "--quiet")
+        self.assertEqual(self.cli("init").stderr, "")
+        ignore = self.project / ".gitignore"
+        ignore.write_text("docs\n", encoding="utf-8")
+        self.assertIn("Git ignores this kit (.gitignore:1:docs)", self.cli("init").stderr)
+        readme = CLI.with_name("README.md").read_text(encoding="utf-8")
+        exception = re.search(r"```gitignore\n(.*?)```", readme, re.S)[1]
+        ignore.write_text("docs\n" + exception, encoding="utf-8")
+        self.assertEqual(self.cli("init").stderr, "")
+        (self.project / "docs" / "private.md").write_text("", encoding="utf-8")
+        self.git("check-ignore", "docs/private.md")  # fails unless it is still ignored
+
     def test_brief_resume_and_task_history(self):
         self.cli("init")
         task = self.cli("task", "add", "Review upload logs").stdout.splitlines()[-1]
